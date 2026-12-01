@@ -34,7 +34,7 @@
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.4.6"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.4.7"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -152,8 +152,11 @@ if [[ "$MGMT_SSH" == yes && ${#ADMIN_KEYS[@]} -eq 0 ]]; then
 fi
 command -v python3 >/dev/null || die "python3 is required (installed by default on Ubuntu Server)"
 
-SERVER_TUN="100.96.${TENANT_ID}.1"
-GW_TUN="100.96.${TENANT_ID}.2"
+# Tunnel /30 of tenant N: consecutive /30s from 100.96.1.0 (tenant 1 = 100.96.1.0/30, tenant 2 = 100.96.1.4/30 …),
+# server .1 and gateway .2 of the block. The same rule is on the EasyGate server.
+TUN_OFF=$(( (TENANT_ID - 1) * 4 ))
+SERVER_TUN="100.96.$(( 1 + (TUN_OFF + 1) / 256 )).$(( (TUN_OFF + 1) % 256 ))"
+GW_TUN="100.96.$(( 1 + (TUN_OFF + 2) / 256 )).$(( (TUN_OFF + 2) % 256 ))"
 
 # ---- Detect the single LAN interface ----------------------------------------
 LAN_IF=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
