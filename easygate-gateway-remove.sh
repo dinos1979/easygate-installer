@@ -2,7 +2,7 @@
 # =============================================================================
 # EasyGate - remove the gateway configuration (undoes easygate-gateway-setup.sh)
 #
-# Removes: the WireGuard tunnel, its keys and config, the tunnel watchdog,
+# Removes: the WireGuard tunnel, its keys and config, the tunnel watchdog, the local checks,
 # the EasyGate firewall/NAT rules (restores the firewall that was there before),
 # IP forwarding, the EasyGate SSH rules, and the 'easyadmin' management account.
 # The hostname, the network settings and other users are not changed.
@@ -16,7 +16,7 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.4.8"
+VERSION="0.4.9"
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -59,6 +59,7 @@ cat <<EOF
 This removes the EasyGate configuration from $(hostname):
   - WireGuard tunnel wg0, its keys and /etc/wireguard (the gateway key is destroyed)
   - the tunnel watchdog (and its restart counter), the TCP 443 fallback client and the wg-quick boot settings
+  - the local checks (easygate-localcheck), their device list and the results kept on this gateway
   - the EasyGate firewall and NAT rules (the previous firewall is restored)
   - IP forwarding and the EasyGate SSH rules
   - the file services (TFTP, HTTP, SFTP / SCP), the 'files' account and the files in /srv/easygate-files
@@ -80,6 +81,16 @@ step() {  # step <description> <command...>: run, report, keep going on failure
   if "$@"; then log "$desc"; else warn "$desc - FAILED (continuing)"; FAILED=1; fi
 }
 
+# ---- 0. Local checks (installer v0.4.9): the loop and its device list, stopped first (its results are in
+# /var/lib/easygate-gateway, removed with the watchdog below) ----
+remove_localcheck() {
+  systemctl disable --now easygate-localcheck.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/easygate-localcheck.service /usr/local/sbin/easygate-localcheck
+  rm -rf /etc/easygate-gateway
+  systemctl daemon-reload
+}
+[[ -e /usr/local/sbin/easygate-localcheck || -d /etc/easygate-gateway ]] && step "Removed the local checks and their device list" remove_localcheck
+
 # ---- 1. Tunnel watchdog (and the re-resolve timer of installers up to v0.2.4) ----
 remove_watchdog() {
   systemctl disable --now easygate-watchdog.timer easygate-reresolve.timer >/dev/null 2>&1 || true
@@ -91,7 +102,7 @@ remove_watchdog() {
         /usr/local/sbin/easygate-reresolve
   rm -rf /var/lib/easygate-gateway
 }
-step "Removed the tunnel watchdog and its restart counter" remove_watchdog
+step "Removed the tunnel watchdog, its restart counter and the kept local-check results" remove_watchdog
 
 # ---- 1b. File services (installer v0.3.0+): servers, account, jail, uploaded files ----
 remove_files() {

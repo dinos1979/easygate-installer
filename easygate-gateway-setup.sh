@@ -30,11 +30,16 @@
 # (300-86400, default 3600). --udp-check: on the TCP fallback, check UDP this often
 # (300-14400 s, default 1800; doubles up to 4 h while UDP keeps failing). From v0.4.5.
 #
+# From v0.4.9 the gateway also checks its devices itself while the server cannot
+# reach it (easygate-localcheck.service, section 8c) and keeps the results for the
+# server. The list of devices and the settings come from the server (portal:
+# Administration > Settings > Monitoring > Gateway buffer); nothing to set here.
+#
 # At the end it prints an ENROLLMENT CODE (EG1....) to paste into the portal:
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.4.8"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.4.9"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -1017,6 +1022,247 @@ EOF
 systemctl daemon-reload
 systemctl enable easygate-files-reset.service >/dev/null 2>&1
 /usr/local/sbin/easygate-files stop >/dev/null || warn "file services: reset failed"
+
+# ---- 8c. Local checks while the server cannot reach this gateway (installer v0.4.9) ----
+# The user (2026-12-11): "i prefer then the gateway to have a buffer, and ping the devices it itself in case of
+# disconnections between the server and the gateway". The EasyGate server writes the site's monitored devices and the
+# settings (portal: Settings -> Monitoring -> Gateway buffer) with "easygate-localcheck set". When nothing has come from
+# the server for QUIET_AFTER seconds, the gateway checks those devices itself (ping and / or a TCP connect, as the
+# server does) and keeps the results; the server reads them ("easygate-localcheck read") once it reaches the gateway
+# again. Only addresses in the gateway's own "approved" set are checked. Nothing is sent anywhere by the gateway.
+mkd 755 /etc/easygate-gateway
+put 755 /usr/local/sbin/easygate-localcheck <<'EOF'
+#!/usr/bin/env bash
+# EasyGate local checks (installer v0.4.9). Subcommands:
+#   run                 the loop (easygate-localcheck.service)
+#   set                 a new list + settings from stdin (the EasyGate server, over SSH with sudo); prints its sha256
+#   status              one line: list hash, checking or not, buffer size (read by the server's gateway check)
+#   read <after> <max>  the buffered lines after sequence number <after>, at most <max> + 1 (the +1 shows there are more)
+# Buffer lines: "<seq> <epoch> Q" (the gateway starts checking), "<seq> <epoch> H" (it stops: the server is heard again),
+#               "<seq> <epoch> C <device id> <ping 1|0|-> <ping ms|-> <port 1|0|-> <port ms|->".
+set -uo pipefail
+CONF=/etc/easygate-gateway/localcheck.conf
+DIR=/var/lib/easygate-gateway
+LOG=$DIR/localcheck.log; SEQF=$DIR/localcheck.seq; LOCK=$DIR/localcheck.lock; STATEF=$DIR/localcheck.state
+IF=wg0; MAX_DEVICES=2000
+LINE_RX='^(#.*|ENABLED=[01]|QUIET_AFTER=[0-9]{2,3}|KEEP_HOURS=[0-9]{1,3}|MAX_MB=[0-9]{1,2}|PARALLEL=[0-9]{1,2}|RECHECK=[0-9]{2,3}|D [0-9]{1,9} [0-9]{1,3}(\.[0-9]{1,3}){3} [01] ([0-9]{1,5}|-) [0-9]{2,4})$'
+
+ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20
+D_ID=(); D_IP=(); D_PING=(); D_PORT=(); D_IV=()
+
+# Reads a list file into the settings and D_*; 1 when a line is unknown or a value is out of range.
+parse_conf() {
+  local f=$1 line v bad=0 id ip p port iv o1 o2 o3 o4
+  ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20
+  D_ID=(); D_IP=(); D_PING=(); D_PORT=(); D_IV=()
+  [[ -r "$f" ]] || return 0
+  grep -Evq "$LINE_RX" "$f" && return 1
+  (( $(grep -c '^D ' "$f") <= MAX_DEVICES )) || return 1
+  while IFS= read -r line; do
+    v=${line#*=}
+    case "$line" in
+      ENABLED=*)     ENABLED=$v ;;
+      QUIET_AFTER=*) if (( 10#$v >= 30 && 10#$v <= 300 )); then QUIET_AFTER=$((10#$v)); else bad=1; fi ;;
+      KEEP_HOURS=*)  if (( 10#$v >= 1 && 10#$v <= 168 )); then KEEP_HOURS=$((10#$v)); else bad=1; fi ;;
+      MAX_MB=*)      if (( 10#$v >= 1 && 10#$v <= 50 )); then MAX_MB=$((10#$v)); else bad=1; fi ;;
+      PARALLEL=*)    if (( 10#$v >= 1 && 10#$v <= 32 )); then PARALLEL=$((10#$v)); else bad=1; fi ;;
+      RECHECK=*)     if (( 10#$v >= 10 && 10#$v <= 120 )); then RECHECK=$((10#$v)); else bad=1; fi ;;
+      D\ *)
+        read -r _ id ip p port iv <<<"$line"
+        IFS=. read -r o1 o2 o3 o4 <<<"$ip"
+        if (( 10#$o1 > 255 || 10#$o2 > 255 || 10#$o3 > 255 || 10#$o4 > 255 )); then bad=1; continue; fi
+        if [[ "$port" != - ]] && (( 10#$port < 1 || 10#$port > 65535 )); then bad=1; continue; fi
+        if (( 10#$iv < 30 || 10#$iv > 3600 )); then bad=1; continue; fi
+        [[ "$p" == 0 && "$port" == - ]] && continue   # nothing to check
+        D_ID+=("$((10#$id))"); D_IP+=("$((10#$o1)).$((10#$o2)).$((10#$o3)).$((10#$o4))"); D_PING+=("$p")
+        D_PORT+=("$( [[ "$port" == - ]] && echo - || echo $((10#$port)) )"); D_IV+=("$((10#$iv))") ;;
+    esac
+  done < "$f"
+  return $bad
+}
+
+# The loop's list: only the addresses the server may reach through this gateway (its "approved" set).
+load_for_run() {
+  local i ids=() ips=() ps=() ports=() ivs=()
+  parse_conf "$CONF" || { logger -t easygate-localcheck "the list has a wrong line: not used"; ENABLED=0; D_ID=(); return; }
+  for i in "${!D_ID[@]}"; do
+    if nft get element inet easygate approved "{ ${D_IP[i]} }" >/dev/null 2>&1; then
+      ids+=("${D_ID[i]}"); ips+=("${D_IP[i]}"); ps+=("${D_PING[i]}"); ports+=("${D_PORT[i]}"); ivs+=("${D_IV[i]}")
+    fi
+  done
+  D_ID=("${ids[@]}"); D_IP=("${ips[@]}"); D_PING=("${ps[@]}"); D_PORT=("${ports[@]}"); D_IV=("${ivs[@]}")
+}
+
+# Lines "<epoch> ..." from stdin into the buffer as "<seq> <epoch> ...", under the lock.
+append() {
+  (
+    flock 9
+    local s=0 line
+    [[ -r "$SEQF" ]] && read -r s < "$SEQF"
+    [[ "$s" =~ ^[0-9]{1,15}$ ]] || s=0
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      s=$((s + 1)); printf '%s %s\n' "$s" "$line" >> "$LOG"
+    done
+    printf '%s\n' "$s" > "$SEQF"
+  ) 9>"$LOCK"
+}
+
+# Older than KEEP_HOURS, then above MAX_MB (oldest first): dropped.
+trim() {
+  (
+    flock 9
+    [[ -s "$LOG" ]] || exit 0
+    local cut max first size
+    cut=$(( $(date +%s) - KEEP_HOURS * 3600 )); max=$(( MAX_MB * 1024 * 1024 ))
+    read -r _ first _ < "$LOG"; size=$(stat -c %s "$LOG")
+    (( ${first:-0} < cut || size > max )) || exit 0
+    awk -v c="$cut" '$2 + 0 >= c' "$LOG" > "$LOG.tmp"
+    if (( $(stat -c %s "$LOG.tmp") > max )); then tail -c "$max" "$LOG.tmp" | tail -n +2 > "$LOG.tmp2"; mv -f "$LOG.tmp2" "$LOG.tmp"; fi
+    chmod 644 "$LOG.tmp"; mv -f "$LOG.tmp" "$LOG"
+  ) 9>"$LOCK"
+}
+
+# One check of device index $1: "<epoch> C <id> <ping> <ping ms> <port> <port ms>". As the server: answered = ping
+# answered or the TCP connect worked (refused counts as no answer).
+check_one() {
+  local i=$1 ip=${D_IP[$1]} p=- pms=- t=- tms=- out t0 t1 at
+  at=$(date +%s)
+  if [[ "${D_PING[i]}" == 1 ]]; then
+    out=$(ping -n -q -c 2 -i 0.2 -W 1 "$ip" 2>/dev/null)
+    if [[ "$out" =~ ([0-9]+)\ received ]] && (( BASH_REMATCH[1] > 0 )); then
+      p=1; [[ "$out" =~ =\ [0-9.]+/([0-9.]+)/ ]] && pms=${BASH_REMATCH[1]}
+    else
+      p=0
+    fi
+  fi
+  if [[ "${D_PORT[i]}" != - ]]; then
+    t0=$(date +%s%N)
+    if timeout 2 bash -c ": </dev/tcp/$ip/${D_PORT[i]}" 2>/dev/null; then
+      t1=$(date +%s%N); t=1; tms=$(( (t1 - t0) / 1000000 ))
+    else
+      t=0
+    fi
+  fi
+  printf '%s C %s %s %s %s %s\n' "$at" "${D_ID[i]}" "$p" "$pms" "$t" "$tms"
+}
+
+declare -A DUE=()
+# The devices due now, PARALLEL at a time; the next check after the device's interval, or after RECHECK when it did
+# not answer (as the server confirms a failure).
+checks() {
+  local now=$1 i id running=0 tmpd f line answered
+  tmpd=$(mktemp -d "${RUNTIME_DIRECTORY:-/tmp}/run.XXXXXX") || return
+  for i in "${!D_ID[@]}"; do
+    id=${D_ID[i]}
+    [[ -n "${DUE[$id]:-}" ]] || DUE[$id]=$(( now + (id * 7) % 30 ))   # the first checks spread over 30 s
+    (( now >= DUE[$id] )) || continue
+    check_one "$i" > "$tmpd/$i" &
+    running=$((running + 1))
+    if (( running >= PARALLEL )); then wait -n; running=$((running - 1)); fi
+  done
+  wait
+  local out="" pa ta
+  for f in "$tmpd"/*; do   # not in a pipe: DUE must change in this shell
+    [[ -s "$f" ]] || continue
+    i=${f##*/}; read -r line < "$f"
+    read -r _ _ _ pa _ ta _ <<<"$line"
+    answered=0; [[ "$pa" == 1 || "$ta" == 1 ]] && answered=1
+    DUE[${D_ID[i]}]=$(( now + (answered ? D_IV[i] : RECHECK) ))
+    out+="$line"$'\n'
+  done
+  [[ -n "$out" ]] && printf '%s' "$out" | append
+  rm -rf "$tmpd"
+}
+
+run() {
+  mkdir -p "$DIR"; touch "$LOG"; chmod 644 "$LOG"
+  local conf_mtime=x last_rx=-1 heard quiet=0 since=0 now rx m trimmed=0
+  heard=$(date +%s)
+  while :; do
+    now=$(date +%s)
+    m=$(stat -c %Y "$CONF" 2>/dev/null || echo 0)
+    if [[ "$m" != "$conf_mtime" ]]; then conf_mtime=$m; load_for_run; DUE=(); fi
+    # bytes received from the server through the tunnel: they grow every few seconds while the server reaches us
+    rx=$(wg show "$IF" transfer 2>/dev/null | awk '{ s += $2 } END { if (NR) print s + 0 }')
+    if [[ -n "$rx" ]]; then
+      if (( rx > last_rx && last_rx >= 0 )); then heard=$now; fi
+      last_rx=$rx                                  # also after a tunnel restart (the counter starts again at 0)
+    fi
+    if (( quiet )) && { (( heard > since )) || (( ! ENABLED )); }; then
+      quiet=0; printf '%s H\n' "$now" | append
+    elif (( ! quiet && ENABLED && ${#D_ID[@]} > 0 && now - heard >= QUIET_AFTER )); then
+      quiet=1; since=$now; DUE=(); printf '%s Q\n' "$now" | append
+    fi
+    if (( quiet )); then checks "$now"; fi
+    printf 'quiet=%s since=%s heard=%s devices=%s\n' "$quiet" "$since" "$heard" "${#D_ID[@]}" > "$STATEF.tmp" && mv -f "$STATEF.tmp" "$STATEF"
+    if (( now - trimmed >= 60 )); then trim; trimmed=$now; fi
+    sleep 10
+  done
+}
+
+status() {
+  local hash=none quiet=0 since=0 seq=0 first=0 lines=0 bytes=0 devices=0
+  [[ -r "$CONF" ]] && hash=$(sha256sum "$CONF" | cut -d' ' -f1)
+  if [[ -r "$STATEF" ]]; then
+    local k v
+    for kv in $(cat "$STATEF"); do k=${kv%%=*}; v=${kv#*=}; [[ "$v" =~ ^[0-9]{1,12}$ ]] || continue
+      case "$k" in quiet) quiet=$v ;; since) since=$v ;; devices) devices=$v ;; esac; done
+  fi
+  [[ -r "$SEQF" ]] && read -r seq < "$SEQF"
+  if [[ -s "$LOG" ]]; then read -r first _ < "$LOG"; lines=$(wc -l < "$LOG"); bytes=$(stat -c %s "$LOG"); fi
+  systemctl is-active --quiet easygate-localcheck || quiet=0
+  printf 'hash=%s quiet=%s since=%s seq=%s first=%s lines=%s bytes=%s devices=%s\n' \
+    "$hash" "$quiet" "$since" "${seq:-0}" "${first:-0}" "$lines" "$bytes" "$devices"
+}
+
+read_log() {
+  [[ "${1:-}" =~ ^[0-9]{1,15}$ && "${2:-}" =~ ^[0-9]{1,5}$ ]] || { echo "usage: read <after> <max>" >&2; exit 2; }
+  [[ -s "$LOG" ]] || exit 0
+  ( flock -s 9; awk -v a="$1" '$1 + 0 > a + 0' "$LOG" | head -n $(( $2 + 1 )) ) 9>"$LOCK"
+}
+
+set_conf() {
+  local tmp
+  mkdir -p "${CONF%/*}"
+  tmp=$(mktemp "${CONF%/*}/.localcheck.XXXXXX")
+  head -c 262144 > "$tmp"
+  if ! parse_conf "$tmp"; then rm -f "$tmp"; echo "list refused: a line is unknown or out of range" >&2; exit 3; fi
+  chmod 644 "$tmp"; mv -f "$tmp" "$CONF"
+  sha256sum "$CONF" | cut -d' ' -f1
+}
+
+case "${1:-}" in
+  run) run ;;
+  set) set_conf ;;
+  status) status ;;
+  read) read_log "${2:-}" "${3:-}" ;;
+  *) echo "usage: easygate-localcheck run|set|status|read <after> <max>" >&2; exit 2 ;;
+esac
+EOF
+
+put 644 /etc/systemd/system/easygate-localcheck.service <<'EOF'
+[Unit]
+Description=EasyGate - checks the site's devices itself while the server cannot reach this gateway
+After=wg-quick@wg0.service nftables.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/easygate-localcheck run
+Restart=always
+RestartSec=10
+Nice=10
+RuntimeDirectory=easygate-localcheck
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable easygate-localcheck.service >/dev/null 2>&1
+systemctl restart easygate-localcheck.service || warn "local checks: the service did not start"
 
 # ---- 9. Start tunnel --------------------------------------------------------
 log "Starting tunnel..."

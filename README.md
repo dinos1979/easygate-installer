@@ -63,6 +63,14 @@ The fallback is switched on or off for all customers on the EasyGate server (Sys
 from each customer's site IPs. The timers are set in the same place and reach the gateway with Update installer.
 Logs: `journalctl -t easygate-watchdog` and `journalctl -u easygate-tcp`.
 
+**Device checks while the server is out of reach (from v0.4.9).** When nothing has come from the EasyGate server
+through the tunnel for a while (45 s by default), the gateway checks the site's monitored devices itself (ping and
+a TCP connect, nothing sent) and keeps the results on its disk; the server reads them when the connection is back,
+so its history and alerts also cover the time it could not see the site. Only devices the server listed and inside
+the gateway's approved subnets are checked. The list and the settings come from the server (Administration →
+Settings → Monitoring → Gateway buffer). On the gateway: `sudo easygate-localcheck status`,
+`journalctl -t easygate-localcheck`.
+
 At the end the script prints an **enrollment code** (`EG1.…`). Paste it into the EasyGate
 portal: it carries the gateway public key, the site public IP, the LAN and the gateway's SSH
 host key (which the portal pins, so it only ever talks to this gateway). The code contains no
@@ -119,6 +127,7 @@ whose installer differs from the server.
 
 | Version | SHA-256 |
 |---|---|
+| v0.4.9 | `easygate-gateway-setup.sh` `14d1b4f841f132d29cdacd395f5c02b3617a859ad7e90a72e2b220215ad5a28a` — the gateway checks its devices itself while the EasyGate server cannot reach it and keeps the results for the server (`easygate-localcheck.service`; list and settings from the server's Monitoring settings, Gateway buffer)<br>`easygate-gateway-remove.sh` `6411e31a2ef512f21890d4a9e37d4093a4546844297bf3d194e968a5692e0a06` — also removes the local checks and their results |
 | v0.4.8 | `easygate-gateway-setup.sh` `f9f0b2d2418cd294b17bf21b3d0880cf892dd0ecc32fca4b8e83c8dabf2eb06c` — the gateway takes its time from the EasyGate server also at sites that block Ubuntu's NTS time servers (`/etc/chrony/conf.d/easygate.conf`: `authselectmode ignore`; before, chrony used the EasyGate source only together with an NTS source)<br>`easygate-gateway-remove.sh` `3285109716e2c638692d702e28fb419600f4a73b60012bb9486982575baee9ad` — also removes that file |
 | v0.4.7 | `easygate-gateway-setup.sh` `fc6db1c6a416cae207b59f57bf64c660b03d748d6a196dec34c3ccaabcfb8c99` — tunnel addresses are consecutive /30s from 100.96.1.0: tenant 1 = 100.96.1.0/30 (unchanged), tenant 2 = 100.96.1.4/30, tenant 3 = 100.96.1.8/30 … (server .1, gateway .2 of each block). Needs EasyGate server v0.4.7; a gateway of tenant 2 or higher changes its tunnel address when updated<br>`easygate-gateway-remove.sh` `d53b2a44a4f85a9db5c373e90878280982576cd491ad2422428325f967feaa7f` — version number only |
 | v0.4.6 | `easygate-gateway-setup.sh` `e4e34ac791b41152653d0eca90e3ddf38210f94c95d7c0490fefb1538dced1c3` — fix: the UDP check on the TCP fallback no longer cuts the tunnel (v0.4.5 reloaded the session with `wg syncconf`, which removed the tunnel's private key because wg0.conf does not hold it: the tunnel then sent nothing for about 3 minutes, until the watchdog restarted it, at every UDP check)<br>`easygate-gateway-remove.sh` `757db0927bb38e7762c87f8948120f21b8a03c0797234a937983718f63b01f23` — version number only |
