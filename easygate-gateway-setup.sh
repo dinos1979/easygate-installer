@@ -35,11 +35,15 @@
 # server. The list of devices and the settings come from the server (portal:
 # Administration > Settings > Monitoring > Gateway buffer); nothing to set here.
 #
+# From v0.5.0 the gateway checks its devices all the time (MODE=always, set by the
+# server): the checks stay on the site's LAN and the server only reads the results
+# through the tunnel (TCP 9180 on the tunnel address, easygate-report.socket).
+#
 # At the end it prints an ENROLLMENT CODE (EG1....) to paste into the portal:
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.4.9"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.5.0"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -298,6 +302,7 @@ table inet easygate {
     ct state established,related accept
     iifname "wg0" icmp type echo-request accept
     ${MGMT_TUNNEL_RULE}
+    iifname "wg0" ip saddr \$SERVER_TUN ip daddr \$GW_TUN tcp dport 9180 accept   # the server reads the device check results
     iifname "wg0" limit rate 6/minute log prefix "easygate-in-deny: " drop
     iifname \$LAN_IF ip saddr @mgmt_src tcp dport { 22, 443 } accept
     iifname \$LAN_IF ip saddr @mgmt_src icmp type echo-request accept
@@ -1033,11 +1038,15 @@ systemctl enable easygate-files-reset.service >/dev/null 2>&1
 mkd 755 /etc/easygate-gateway
 put 755 /usr/local/sbin/easygate-localcheck <<'EOF'
 #!/usr/bin/env bash
-# EasyGate local checks (installer v0.4.9). Subcommands:
+# EasyGate local checks (installer v0.4.9; MODE=always and serve from v0.5.0). Subcommands:
 #   run                 the loop (easygate-localcheck.service)
 #   set                 a new list + settings from stdin (the EasyGate server, over SSH with sudo); prints its sha256
 #   status              one line: list hash, checking or not, buffer size (read by the server's gateway check)
 #   read <after> <max>  the buffered lines after sequence number <after>, at most <max> + 1 (the +1 shows there are more)
+#   serve               one request "R <after> <max>" on stdin (easygate-report@.service, the server through the tunnel):
+#                       the same lines as read, gzip'ed
+# MODE=always: the devices are checked all the time (the server only reads the results); MODE=buffer: only while the
+# server has been silent for QUIET_AFTER seconds.
 # Buffer lines: "<seq> <epoch> Q" (the gateway starts checking), "<seq> <epoch> H" (it stops: the server is heard again),
 #               "<seq> <epoch> C <device id> <ping 1|0|-> <ping ms|-> <port 1|0|-> <port ms|->".
 set -uo pipefail
@@ -1045,15 +1054,15 @@ CONF=/etc/easygate-gateway/localcheck.conf
 DIR=/var/lib/easygate-gateway
 LOG=$DIR/localcheck.log; SEQF=$DIR/localcheck.seq; LOCK=$DIR/localcheck.lock; STATEF=$DIR/localcheck.state
 IF=wg0; MAX_DEVICES=2000
-LINE_RX='^(#.*|ENABLED=[01]|QUIET_AFTER=[0-9]{2,3}|KEEP_HOURS=[0-9]{1,3}|MAX_MB=[0-9]{1,2}|PARALLEL=[0-9]{1,2}|RECHECK=[0-9]{2,3}|D [0-9]{1,9} [0-9]{1,3}(\.[0-9]{1,3}){3} [01] ([0-9]{1,5}|-) [0-9]{2,4})$'
+LINE_RX='^(#.*|ENABLED=[01]|QUIET_AFTER=[0-9]{2,3}|KEEP_HOURS=[0-9]{1,3}|MAX_MB=[0-9]{1,2}|PARALLEL=[0-9]{1,2}|RECHECK=[0-9]{2,3}|MODE=(always|buffer)|D [0-9]{1,9} [0-9]{1,3}(\.[0-9]{1,3}){3} [01] ([0-9]{1,5}|-) [0-9]{2,4})$'
 
-ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20
+ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20; MODE=buffer
 D_ID=(); D_IP=(); D_PING=(); D_PORT=(); D_IV=()
 
 # Reads a list file into the settings and D_*; 1 when a line is unknown or a value is out of range.
 parse_conf() {
   local f=$1 line v bad=0 id ip p port iv o1 o2 o3 o4
-  ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20
+  ENABLED=0; QUIET_AFTER=45; KEEP_HOURS=72; MAX_MB=8; PARALLEL=8; RECHECK=20; MODE=buffer
   D_ID=(); D_IP=(); D_PING=(); D_PORT=(); D_IV=()
   [[ -r "$f" ]] || return 0
   grep -Evq "$LINE_RX" "$f" && return 1
@@ -1067,6 +1076,7 @@ parse_conf() {
       MAX_MB=*)      if (( 10#$v >= 1 && 10#$v <= 50 )); then MAX_MB=$((10#$v)); else bad=1; fi ;;
       PARALLEL=*)    if (( 10#$v >= 1 && 10#$v <= 32 )); then PARALLEL=$((10#$v)); else bad=1; fi ;;
       RECHECK=*)     if (( 10#$v >= 10 && 10#$v <= 120 )); then RECHECK=$((10#$v)); else bad=1; fi ;;
+      MODE=*)        MODE=$v ;;
       D\ *)
         read -r _ id ip p port iv <<<"$line"
         IFS=. read -r o1 o2 o3 o4 <<<"$ip"
@@ -1192,34 +1202,45 @@ run() {
     if (( quiet )) && { (( heard > since )) || (( ! ENABLED )); }; then
       quiet=0; printf '%s H\n' "$now" | append
     elif (( ! quiet && ENABLED && ${#D_ID[@]} > 0 && now - heard >= QUIET_AFTER )); then
-      quiet=1; since=$now; DUE=(); printf '%s Q\n' "$now" | append
+      quiet=1; since=$now; [[ "$MODE" == always ]] || DUE=(); printf '%s Q\n' "$now" | append
     fi
-    if (( quiet )); then checks "$now"; fi
-    printf 'quiet=%s since=%s heard=%s devices=%s\n' "$quiet" "$since" "$heard" "${#D_ID[@]}" > "$STATEF.tmp" && mv -f "$STATEF.tmp" "$STATEF"
+    # MODE=always: all the time (the server only reads the results); buffer: only while the server is silent
+    if (( quiet )) || [[ "$MODE" == always ]] && (( ENABLED && ${#D_ID[@]} > 0 )); then checks "$now"; fi
+    printf 'quiet=%s since=%s heard=%s devices=%s always=%s\n' "$quiet" "$since" "$heard" "${#D_ID[@]}" "$( [[ $MODE == always ]] && echo 1 || echo 0 )" > "$STATEF.tmp" && mv -f "$STATEF.tmp" "$STATEF"
     if (( now - trimmed >= 60 )); then trim; trimmed=$now; fi
     sleep 10
   done
 }
 
 status() {
-  local hash=none quiet=0 since=0 seq=0 first=0 lines=0 bytes=0 devices=0
+  local hash=none quiet=0 since=0 seq=0 first=0 lines=0 bytes=0 devices=0 always=0
   [[ -r "$CONF" ]] && hash=$(sha256sum "$CONF" | cut -d' ' -f1)
   if [[ -r "$STATEF" ]]; then
     local k v
     for kv in $(cat "$STATEF"); do k=${kv%%=*}; v=${kv#*=}; [[ "$v" =~ ^[0-9]{1,12}$ ]] || continue
-      case "$k" in quiet) quiet=$v ;; since) since=$v ;; devices) devices=$v ;; esac; done
+      case "$k" in quiet) quiet=$v ;; since) since=$v ;; devices) devices=$v ;; always) always=$v ;; esac; done
   fi
   [[ -r "$SEQF" ]] && read -r seq < "$SEQF"
   if [[ -s "$LOG" ]]; then read -r first _ < "$LOG"; lines=$(wc -l < "$LOG"); bytes=$(stat -c %s "$LOG"); fi
   systemctl is-active --quiet easygate-localcheck || quiet=0
-  printf 'hash=%s quiet=%s since=%s seq=%s first=%s lines=%s bytes=%s devices=%s\n' \
-    "$hash" "$quiet" "$since" "${seq:-0}" "${first:-0}" "$lines" "$bytes" "$devices"
+  printf 'hash=%s quiet=%s since=%s seq=%s first=%s lines=%s bytes=%s devices=%s always=%s\n' \
+    "$hash" "$quiet" "$since" "${seq:-0}" "${first:-0}" "$lines" "$bytes" "$devices" "$always"
 }
 
 read_log() {
   [[ "${1:-}" =~ ^[0-9]{1,15}$ && "${2:-}" =~ ^[0-9]{1,5}$ ]] || { echo "usage: read <after> <max>" >&2; exit 2; }
   [[ -s "$LOG" ]] || exit 0
   ( flock -s 9; awk -v a="$1" '$1 + 0 > a + 0' "$LOG" | head -n $(( $2 + 1 )) ) 9>"$LOCK"
+}
+
+# One request from the server through the tunnel (easygate-report@.service, stdin / stdout = the connection):
+# "R <after> <max>" -> the lines of "read", gzip'ed (an empty answer is an empty gzip stream). Anything else: closed.
+serve() {
+  local req
+  IFS= read -r -t 5 req || exit 0
+  req=${req%$'\r'}
+  [[ "$req" =~ ^R\ ([0-9]{1,15})\ ([0-9]{1,5})$ ]] || exit 0
+  ( read_log "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" ) | gzip -c -1
 }
 
 set_conf() {
@@ -1237,7 +1258,8 @@ case "${1:-}" in
   set) set_conf ;;
   status) status ;;
   read) read_log "${2:-}" "${3:-}" ;;
-  *) echo "usage: easygate-localcheck run|set|status|read <after> <max>" >&2; exit 2 ;;
+  serve) serve ;;
+  *) echo "usage: easygate-localcheck run|set|status|read <after> <max>|serve" >&2; exit 2 ;;
 esac
 EOF
 
@@ -1263,6 +1285,41 @@ EOF
 systemctl daemon-reload
 systemctl enable easygate-localcheck.service >/dev/null 2>&1
 systemctl restart easygate-localcheck.service || warn "local checks: the service did not start"
+
+# The server reads the results here (v0.5.0): TCP 9180 on the tunnel address only (the firewall allows only the
+# server's tunnel address), one short-lived "easygate-localcheck serve" per connection. Nothing listens on the LAN.
+put 644 /etc/systemd/system/easygate-report.socket <<EOF
+[Unit]
+Description=EasyGate - the server reads the device check results here (tunnel address only)
+After=wg-quick@wg0.service
+
+[Socket]
+ListenStream=${GW_TUN}:9180
+FreeBind=yes
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
+EOF
+put 644 /etc/systemd/system/easygate-report@.service <<'EOF'
+[Unit]
+Description=EasyGate - sends the device check results to the server
+
+[Service]
+ExecStart=/usr/local/sbin/easygate-localcheck serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=15
+Nice=10
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+EOF
+systemctl daemon-reload
+systemctl enable easygate-report.socket >/dev/null 2>&1
+systemctl restart easygate-report.socket || warn "local checks: the result reader (easygate-report.socket) did not start"
 
 # ---- 9. Start tunnel --------------------------------------------------------
 log "Starting tunnel..."

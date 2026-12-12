@@ -16,7 +16,7 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.4.9"
+VERSION="0.5.0"
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -59,7 +59,7 @@ cat <<EOF
 This removes the EasyGate configuration from $(hostname):
   - WireGuard tunnel wg0, its keys and /etc/wireguard (the gateway key is destroyed)
   - the tunnel watchdog (and its restart counter), the TCP 443 fallback client and the wg-quick boot settings
-  - the local checks (easygate-localcheck), their device list and the results kept on this gateway
+  - the local checks (easygate-localcheck, easygate-report.socket), their device list and the results kept on this gateway
   - the EasyGate firewall and NAT rules (the previous firewall is restored)
   - IP forwarding and the EasyGate SSH rules
   - the file services (TFTP, HTTP, SFTP / SCP), the 'files' account and the files in /srv/easygate-files
@@ -84,12 +84,14 @@ step() {  # step <description> <command...>: run, report, keep going on failure
 # ---- 0. Local checks (installer v0.4.9): the loop and its device list, stopped first (its results are in
 # /var/lib/easygate-gateway, removed with the watchdog below) ----
 remove_localcheck() {
+  systemctl disable --now easygate-report.socket >/dev/null 2>&1 || true      # v0.5.0: where the server reads the results
   systemctl disable --now easygate-localcheck.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/easygate-localcheck.service /usr/local/sbin/easygate-localcheck
+  rm -f /etc/systemd/system/easygate-report.socket /etc/systemd/system/easygate-report@.service
   rm -rf /etc/easygate-gateway
   systemctl daemon-reload
 }
-[[ -e /usr/local/sbin/easygate-localcheck || -d /etc/easygate-gateway ]] && step "Removed the local checks and their device list" remove_localcheck
+[[ -e /usr/local/sbin/easygate-localcheck || -e /etc/systemd/system/easygate-report.socket || -d /etc/easygate-gateway ]] && step "Removed the local checks and their device list" remove_localcheck
 
 # ---- 1. Tunnel watchdog (and the re-resolve timer of installers up to v0.2.4) ----
 remove_watchdog() {
