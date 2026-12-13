@@ -16,7 +16,7 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.5.0"
+VERSION="0.6.0"
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -60,6 +60,7 @@ This removes the EasyGate configuration from $(hostname):
   - WireGuard tunnel wg0, its keys and /etc/wireguard (the gateway key is destroyed)
   - the tunnel watchdog (and its restart counter), the TCP 443 fallback client and the wg-quick boot settings
   - the local checks (easygate-localcheck, easygate-report.socket), their device list and the results kept on this gateway
+  - the Zabbix proxy (v0.6.0): its settings, key, data and the zabbix-proxy-sqlite3 / zabbix-release packages
   - the EasyGate firewall and NAT rules (the previous firewall is restored)
   - IP forwarding and the EasyGate SSH rules
   - the file services (TFTP, HTTP, SFTP / SCP), the 'files' account and the files in /srv/easygate-files
@@ -92,6 +93,21 @@ remove_localcheck() {
   systemctl daemon-reload
 }
 [[ -e /usr/local/sbin/easygate-localcheck || -e /etc/systemd/system/easygate-report.socket || -d /etc/easygate-gateway ]] && step "Removed the local checks and their device list" remove_localcheck
+
+# ---- 0b. Zabbix proxy (installer v0.6.0): stopped, its settings, PSK key and data removed, then its packages ----
+remove_zabbix() {
+  systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
+  rm -f /usr/local/sbin/easygate-zabbix /etc/zabbix/easygate-proxy.psk /etc/easygate-gateway/zabbix.conf
+  rm -rf /etc/systemd/system/zabbix-proxy.service.d
+  systemctl daemon-reload
+  export DEBIAN_FRONTEND=noninteractive
+  local pkgs=()
+  for p in zabbix-proxy-sqlite3 zabbix-release; do dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p"); done
+  [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
+  rm -f /var/lib/zabbix/zabbix_proxy.db
+  return 0
+}
+[[ -e /usr/local/sbin/easygate-zabbix ]] || dpkg -s zabbix-proxy-sqlite3 >/dev/null 2>&1 && step "Removed the Zabbix proxy, its settings and key" remove_zabbix
 
 # ---- 1. Tunnel watchdog (and the re-resolve timer of installers up to v0.2.4) ----
 remove_watchdog() {

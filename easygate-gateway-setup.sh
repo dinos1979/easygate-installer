@@ -39,11 +39,15 @@
 # server): the checks stay on the site's LAN and the server only reads the results
 # through the tunnel (TCP 9180 on the tunnel address, easygate-report.socket).
 #
+# From v0.6.0 a Zabbix proxy (8.0 LTS, active) is installed (section 8d). It stays off until the
+# server sends its settings (portal: Administration > Settings > Monitoring > Zabbix); then it polls
+# the site's switches and receives the Zabbix agents of its servers on TCP 10051 (site subnets only).
+#
 # At the end it prints an ENROLLMENT CODE (EG1....) to paste into the portal:
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.5.0"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.6.0"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -294,6 +298,9 @@ table inet easygate {
   set approved  { type ipv4_addr; flags interval; elements = { ${APPROVED_ELEMS} } }
   # Sources allowed to manage the gateway locally (SSH / web UI)
   set mgmt_src  { type ipv4_addr; flags interval; elements = { ${MGMT_ELEMS} } }
+  # v0.6.0: the site's subnets whose Zabbix agents may send to the proxy on this gateway (section 8d). Filled by
+  # easygate-zabbix from the server's settings; empty (closed) until Zabbix is turned on for this site.
+  set zabbix_src { type ipv4_addr; flags interval; auto-merge; }
 
   chain input {
     type filter hook input priority filter; policy drop;
@@ -308,6 +315,7 @@ table inet easygate {
     iifname \$LAN_IF ip saddr @mgmt_src icmp type echo-request accept
     iifname \$LAN_IF udp sport 67 udp dport 68 accept              # DHCP replies
     iifname \$LAN_IF jump files_in                                 # file services, only while started (section 8b)
+    iifname \$LAN_IF ip saddr @zabbix_src tcp dport 10051 accept   # Zabbix agents (active) send to the proxy (section 8d)
   }
 
   # Filled by easygate-files start (TFTP / HTTP / SFTP-SCP ports) and emptied by stop. Empty after every boot.
@@ -1321,6 +1329,184 @@ systemctl daemon-reload
 systemctl enable easygate-report.socket >/dev/null 2>&1
 systemctl restart easygate-report.socket || warn "local checks: the result reader (easygate-report.socket) did not start"
 
+# ---- 8d. Zabbix proxy (v0.6.0) ------------------------------------------------
+# The user, 2026-12-12: "I prefer the communication that is related to monitoring snmp or other protocols to be between
+# the end devices and the gateway ... keep the throughput to the minimum". An ACTIVE Zabbix proxy runs here: it polls the
+# site's switches (SNMP) and receives the Zabbix agents (agent 2, active) of the site's Linux / Windows servers on the
+# LAN, keeps the data while the tunnel is down (offline buffer) and sends it compressed to the server's tunnel address
+# (TCP 10051 over wg0; the EasyGate server passes it on to the central Zabbix). Installed here, but started only when
+# the server sends its settings (portal: Administration > Settings > Monitoring > Zabbix; easygate-zabbix set):
+# name, TLS-PSK key, buffer. The LAN opening for the agents (TCP 10051, set zabbix_src) holds only the site's
+# subnets, and only while Zabbix is on.
+ZBX_SERIES="8.0"
+ZBX_RELEASE="zabbix-release_8.0-1+ubuntu26.04_all.deb"
+ZBX_RELEASE_SHA256="6d4fe888abea5ff244a9297ea1c68476d384c79160f7d14d9d359f3fbfb16a70"
+install_zabbix() {
+  if ! dpkg -s zabbix-release >/dev/null 2>&1 || [[ "$(dpkg-query -W -f='${Version}' zabbix-release 2>/dev/null)" != 2:${ZBX_SERIES}* ]]; then
+    local deb
+    deb=$(mktemp /tmp/zabbix-release.XXXXXX.deb)
+    curl -fsSL --max-time 120 -o "$deb" "https://repo.zabbix.com/zabbix/${ZBX_SERIES}/release/ubuntu/pool/main/z/zabbix-release/${ZBX_RELEASE//+/%2B}" || { rm -f "$deb"; return 1; }
+    echo "${ZBX_RELEASE_SHA256}  $deb" | sha256sum -c --quiet || { rm -f "$deb"; warn "Zabbix: the repository package does not match its pinned hash"; return 1; }
+    dpkg -i "$deb" >/dev/null || { rm -f "$deb"; return 1; }
+    rm -f "$deb"
+    apt-get update -q >/dev/null || return 1
+  fi
+  # --force-confold: the proxy's settings file is EasyGate's (easygate-zabbix writes it); a package update keeps it
+  apt-get install -y -q -o Dpkg::Options::=--force-confold zabbix-proxy-sqlite3 >/dev/null || return 1
+  install -d -o zabbix -g zabbix -m 750 /var/lib/zabbix
+}
+
+put 755 /usr/local/sbin/easygate-zabbix <<'EOF'
+#!/usr/bin/env bash
+# EasyGate - the Zabbix proxy of this gateway (installer v0.6.0). Run by the EasyGate server over the tunnel:
+#   set        the settings on stdin (KEY=value lines, below); every line is checked, the proxy's own config test
+#              must pass, then the proxy is (re)started or stopped; prints the status line and the settings' hash
+#   status     one line: "zabbix hash=<sha256|none> active=0|1 version=x.y.z lan=<gateway LAN address>"
+#   firewall   the agents' subnets of the settings into the firewall (zabbix-proxy start, after a firewall reload)
+set -uo pipefail
+CONF=/etc/easygate-gateway/zabbix.conf
+PROXY_CONF=/etc/zabbix/zabbix_proxy.conf
+PSK_FILE=/etc/zabbix/easygate-proxy.psk
+die() { echo "$*" >&2; exit 3; }
+num() { [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
+
+parse() {   # parse <file>: ENABLED NAME SERVER PSK_IDENTITY PSK OFFLINE_HOURS SEND_SECONDS CONFIG_SECONDS NETS; 1 = a wrong line
+  ENABLED=0; NAME=""; SERVER=""; PSK_IDENTITY=""; PSK=""; OFFLINE_HOURS=72; SEND_SECONDS=10; CONFIG_SECONDS=300; NETS=""
+  local line k v n
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || return 1
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    case "$k" in
+      ENABLED) [[ "$v" =~ ^[01]$ ]] || return 1; ENABLED=$v ;;
+      NAME) [[ "$v" =~ ^eg-gw-[0-9]{1,9}$ ]] || return 1; NAME=$v ;;
+      PSK_IDENTITY) [[ "$v" =~ ^eg-gw-[0-9]{1,9}$ ]] || return 1; PSK_IDENTITY=$v ;;
+      SERVER) [[ "$v" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1; SERVER=$v ;;
+      PSK) [[ "$v" =~ ^[0-9a-f]{64}$ ]] || return 1; PSK=$v ;;
+      OFFLINE_HOURS) num "$v" 1 720 || return 1; OFFLINE_HOURS=$v ;;
+      SEND_SECONDS) num "$v" 1 3600 || return 1; SEND_SECONDS=$v ;;
+      CONFIG_SECONDS) num "$v" 10 3600 || return 1; CONFIG_SECONDS=$v ;;
+      NETS) for n in $v; do [[ "$n" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1; done; NETS=$v ;;
+      *) return 1 ;;
+    esac
+  done < "$1"
+  if [[ $ENABLED == 1 ]]; then [[ -n "$NAME" && -n "$SERVER" && -n "$PSK" && "$PSK_IDENTITY" == "$NAME" ]] || return 1; fi
+  return 0
+}
+
+firewall() {
+  nft list set inet easygate zabbix_src >/dev/null 2>&1 || return 0   # a firewall from before v0.6.0: nothing to open
+  nft flush set inet easygate zabbix_src
+  ENABLED=0; [[ -f "$CONF" ]] && parse "$CONF"
+  if [[ $ENABLED == 1 && -n "$NETS" ]]; then nft add element inet easygate zabbix_src "{ ${NETS// /, } }"; fi
+  return 0
+}
+
+lan_ip() {
+  local dev
+  dev=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n "$dev" ]] && ip -4 -o addr show dev "$dev" | awk 'NR==1{split($4,a,"/"); print a[1]}'
+}
+
+status() {
+  local h=none active=0 ver lan
+  [[ -f "$CONF" ]] && h=$(sha256sum "$CONF" | cut -d' ' -f1)
+  systemctl is-active --quiet zabbix-proxy && active=1
+  ver=$(zabbix_proxy -V 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+  lan=$(lan_ip)
+  echo "zabbix hash=$h active=$active version=${ver:-none} lan=${lan:-none}"
+}
+
+write_proxy_conf() {   # write_proxy_conf <file>
+  cat > "$1" <<CONF
+# EasyGate: written by easygate-zabbix from the EasyGate server's settings. Changes here are overwritten.
+ProxyMode=0
+Server=${SERVER}
+Hostname=${NAME}
+LogFile=/var/log/zabbix/zabbix_proxy.log
+LogFileSize=10
+PidFile=/run/zabbix/zabbix_proxy.pid
+SocketDir=/run/zabbix
+DBName=/var/lib/zabbix/zabbix_proxy.db
+ProxyOfflineBuffer=${OFFLINE_HOURS}
+DataSenderFrequency=${SEND_SECONDS}
+ProxyConfigFrequency=${CONFIG_SECONDS}
+ListenPort=10051
+Timeout=4
+LogSlowQueries=3000
+StatsAllowedIP=127.0.0.1
+TLSConnect=psk
+TLSPSKIdentity=${NAME}
+TLSPSKFile=${PSK_FILE}
+CONF
+}
+
+set_conf() {
+  local tmp ptmp ktmp out
+  mkdir -p "${CONF%/*}"
+  tmp=$(mktemp "${CONF%/*}/.zabbix.XXXXXX")
+  head -c 8192 > "$tmp"
+  parse "$tmp" || { rm -f "$tmp"; die "settings refused: a line is unknown or out of range"; }
+  if [[ $ENABLED == 1 ]]; then
+    grep -qxF "AllowedIPs = ${SERVER}/32" /etc/wireguard/wg0.conf || { rm -f "$tmp"; die "settings refused: the server address is not this gateway's server"; }
+    command -v zabbix_proxy >/dev/null || { rm -f "$tmp"; die "the Zabbix proxy is not installed on this gateway (installer 0.6.0 or later)"; }
+    install -d -o zabbix -g zabbix -m 750 /var/lib/zabbix
+    ptmp=$(mktemp /etc/zabbix/.easygate-proxy.XXXXXX); ktmp=$(mktemp /etc/zabbix/.easygate-psk.XXXXXX)
+    write_proxy_conf "$ptmp"; printf '%s\n' "$PSK" > "$ktmp"
+    chown root:zabbix "$ptmp" "$ktmp"; chmod 640 "$ptmp" "$ktmp"
+    # the proxy's own check of its settings, where this version has it
+    if zabbix_proxy --help 2>&1 | grep -q -- '--test-config'; then
+      if ! out=$(runuser -u zabbix -- zabbix_proxy -T -c "$ptmp" 2>&1); then
+        rm -f "$tmp" "$ptmp" "$ktmp"; die "settings refused by the Zabbix proxy: $(printf '%s' "$out" | tail -n1)"
+      fi
+    fi
+    mv -f "$ktmp" "$PSK_FILE"; mv -f "$ptmp" "$PROXY_CONF"
+    chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+    systemctl enable zabbix-proxy >/dev/null 2>&1
+    systemctl restart zabbix-proxy || die "the Zabbix proxy did not start (see /var/log/zabbix/zabbix_proxy.log)"
+  else
+    systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
+    rm -f "$PSK_FILE"
+    chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+  fi
+  firewall
+  status
+  sha256sum "$CONF" | cut -d' ' -f1
+}
+
+case "${1:-}" in
+  set) set_conf ;;
+  status) status ;;
+  firewall) firewall ;;
+  *) echo "usage: easygate-zabbix set|status|firewall" >&2; exit 2 ;;
+esac
+EOF
+
+mkd 755 /etc/systemd/system/zabbix-proxy.service.d
+put 644 /etc/systemd/system/zabbix-proxy.service.d/easygate.conf <<'EOF'
+# EasyGate: the agents' LAN opening follows the proxy's settings; started after the firewall and the tunnel
+[Unit]
+After=nftables.service wg-quick@wg0.service
+[Service]
+ExecStartPre=/usr/local/sbin/easygate-zabbix firewall
+EOF
+systemctl daemon-reload
+if install_zabbix; then
+  ZBX_ON=0
+  [[ -f /etc/easygate-gateway/zabbix.conf ]] && grep -qx 'ENABLED=1' /etc/easygate-gateway/zabbix.conf && ZBX_ON=1
+  if (( ZBX_ON )); then
+    systemctl restart zabbix-proxy || warn "Zabbix: the proxy did not start (see /var/log/zabbix/zabbix_proxy.log)"
+  else
+    # installed, but off until the server sends its settings
+    systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
+  fi
+  /usr/local/sbin/easygate-zabbix firewall || true
+  ZABBIX_STATE="Zabbix proxy $(zabbix_proxy -V 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) installed ($( (( ZBX_ON )) && echo running || echo "off until the server turns it on"))"
+else
+  warn "Zabbix: the proxy could not be installed (repo.zabbix.com reachable?). Everything else works; run the installer again later."
+  ZABBIX_STATE="not installed (run the installer again)"
+fi
+
 # ---- 9. Start tunnel --------------------------------------------------------
 log "Starting tunnel..."
 systemctl enable wg-quick@wg0 >/dev/null 2>&1
@@ -1373,6 +1559,7 @@ else
   warn "neither chrony nor systemd-timesyncd is installed: the gateway clock is not synchronised"
 fi
 log "Time sync:        $TIME_SYNC"
+log "Zabbix:           $ZABBIX_STATE"
 
 PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || true)
 [[ "$PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || PUBLIC_IP=""
@@ -1406,6 +1593,7 @@ cat <<EOF
  Site public IP:       ${PUBLIC_IP:-unknown - check with your router}
  SSH host key:         $HOST_FP
  Time sync:            $TIME_SYNC
+ Zabbix:               $ZABBIX_STATE
  Tunnel watchdog:      $( (( RESTART_AFTER > 0 )) && echo "restart after ${RESTART_AFTER}s without reply" || echo "no restarts"), retries ${RETRY_EVERY}s/${RETRY_THEN}s (x${RETRY_COUNT} each) then ${RETRY_LAST}s, UDP check every ${UDP_CHECK}s
  TCP fallback:         $( (( TCP_PORT > 0 )) && echo "TLS to $SERVER:$TCP_PORT when UDP is blocked (if the server allows it)" || echo "off")
 

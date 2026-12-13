@@ -10,7 +10,7 @@ Always download a **tagged version** and check its SHA-256 against the value you
 from EasyTech before running it.
 
 ```bash
-VER=v0.5.0
+VER=v0.6.0
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-setup.sh"
 sha256sum easygate-gateway-setup.sh        # must match the published hash for ${VER}
 sudo bash easygate-gateway-setup.sh \
@@ -75,7 +75,17 @@ Settings → Monitoring → Gateway buffer). On the gateway: `sudo easygate-loca
 the gateway checks the site's monitored devices all the time, on the site's own network, and the server only reads
 the results through the tunnel every 30 s, so the checks no longer cross the site's internet line. The results are
 served on the gateway's tunnel address only, TCP 9180 (`easygate-report.socket`); the firewall allows it only from
-the server's tunnel address. Nothing listens on the LAN or internet side.
+the server's tunnel address. Nothing listens on the internet side.
+
+**Zabbix proxy (from v0.6.0).** The installer adds the official Zabbix 8.0 LTS repository (its release package is
+checked against a pinned SHA-256) and installs `zabbix-proxy-sqlite3`, **switched off**. When Zabbix is turned on in
+the EasyGate server (Settings → Monitoring → Zabbix), the server sends the proxy its name, its own TLS-PSK key and its
+settings, and starts it. The proxy then reads the site's switches by SNMP and receives the data of Zabbix agent 2 on
+the site's Linux and Windows servers, on the site's own network, keeps it while the line is down (72 h by default) and
+sends it in batches to the server through the tunnel (active proxy: TCP 10051 to the server's tunnel address, nothing
+opened towards the gateway). The agents reach the proxy on the gateway's LAN address, TCP 10051, allowed only from the
+site's approved subnets and only while Zabbix is on. On the gateway: `sudo easygate-zabbix status`,
+`journalctl -u zabbix-proxy`.
 
 At the end the script prints an **enrollment code** (`EG1.…`). Paste it into the EasyGate
 portal: it carries the gateway public key, the site public IP, the LAN and the gateway's SSH
@@ -114,7 +124,7 @@ Run it on the gateway console or over SSH from the LAN (not over the tunnel), lo
 with the site's own admin account:
 
 ```bash
-VER=v0.5.0
+VER=v0.6.0
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-remove.sh"
 sha256sum easygate-gateway-remove.sh       # must match the published hash for ${VER}
 sudo bash easygate-gateway-remove.sh       # asks you to type REMOVE
@@ -133,6 +143,7 @@ whose installer differs from the server.
 
 | Version | SHA-256 |
 |---|---|
+| v0.6.0 | `easygate-gateway-setup.sh` `87b69067b8866c6282ce19bd93ea0a17edbb1c66f3cade6c25eb294870f75561` — Zabbix proxy 8.0 LTS (`zabbix-proxy-sqlite3`, official repository, release package pinned by SHA-256), off until the EasyGate server turns Zabbix on and sends its settings (`easygate-zabbix`); active proxy to the server's tunnel address TCP 10051, TLS-PSK; agents on the LAN TCP 10051 from the approved subnets only. Needs EasyGate server v0.6.0<br>`easygate-gateway-remove.sh` `587adb700468f53796a05d83d83451e63183a1b708b007141367ee9f2afbe1dd` — also removes the Zabbix proxy, its repository, settings and data |
 | v0.5.0 | `easygate-gateway-setup.sh` `d011e52754925545a24ea8081e579cc4b65927b5e6194e4440468ac34e8b3d29` — the gateway checks its devices all the time and the EasyGate server reads the results through the tunnel (TCP 9180 on the tunnel address, `easygate-report.socket`, allowed only from the server's tunnel address); needs EasyGate server v0.5.0. The server's setting decides (Settings → Monitoring → Gateway checks)<br>`easygate-gateway-remove.sh` `002882c6a83e6e8a6aed377a1db667a09d081506fc57ba896a8546250bc1b29b` — also removes the result reader
 | v0.4.9 | `easygate-gateway-setup.sh` `14d1b4f841f132d29cdacd395f5c02b3617a859ad7e90a72e2b220215ad5a28a` — the gateway checks its devices itself while the EasyGate server cannot reach it and keeps the results for the server (`easygate-localcheck.service`; list and settings from the server's Monitoring settings, Gateway buffer)<br>`easygate-gateway-remove.sh` `6411e31a2ef512f21890d4a9e37d4093a4546844297bf3d194e968a5692e0a06` — also removes the local checks and their results |
 | v0.4.8 | `easygate-gateway-setup.sh` `f9f0b2d2418cd294b17bf21b3d0880cf892dd0ecc32fca4b8e83c8dabf2eb06c` — the gateway takes its time from the EasyGate server also at sites that block Ubuntu's NTS time servers (`/etc/chrony/conf.d/easygate.conf`: `authselectmode ignore`; before, chrony used the EasyGate source only together with an NTS source)<br>`easygate-gateway-remove.sh` `3285109716e2c638692d702e28fb419600f4a73b60012bb9486982575baee9ad` — also removes that file |
