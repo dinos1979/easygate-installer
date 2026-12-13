@@ -42,12 +42,13 @@
 # From v0.6.0 a Zabbix proxy (8.0 LTS, active) is installed (section 8d). It stays off until the
 # server sends its settings (portal: Administration > Settings > Monitoring > Zabbix); then it polls
 # the site's switches and receives the Zabbix agents of its servers on TCP 10051 (site subnets only).
+# From v0.6.1 fping is installed with it (the ping items of the Zabbix templates need it).
 #
 # At the end it prints an ENROLLMENT CODE (EG1....) to paste into the portal:
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.6.0"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.6.1"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -1354,15 +1355,27 @@ install_zabbix() {
   # --force-confold: the proxy's settings file is EasyGate's (easygate-zabbix writes it); a package update keeps it
   apt-get install -y -q -o Dpkg::Options::=--force-confold zabbix-proxy-sqlite3 >/dev/null || return 1
   install -d -o zabbix -g zabbix -m 750 /var/lib/zabbix
+  # v0.6.1: fping for the templates' ping items (icmpping, icmppingloss, icmppingsec); found missing on Flamingo, 2026-12-13.
+  # The removal script takes it away again only when this installer added it (the marker).
+  if ! command -v fping >/dev/null; then
+    apt-get install -y -q fping >/dev/null || { warn "Zabbix: fping could not be installed; the ping items stay unsupported"; return 0; }
+    : > /etc/zabbix/.easygate-fping
+  fi
+  # the proxy runs as zabbix: fping must be able to send ICMP for it (unprivileged ICMP, or the raw-socket capability)
+  if ! runuser -u zabbix -- fping -q -c1 -t500 127.0.0.1 >/dev/null 2>&1; then
+    setcap cap_net_raw+ep "$(command -v fping)" 2>/dev/null || warn "Zabbix: fping cannot send ICMP as the zabbix user"
+  fi
+  return 0
 }
 
 put 755 /usr/local/sbin/easygate-zabbix <<'EOF'
 #!/usr/bin/env bash
-# EasyGate - the Zabbix proxy of this gateway (installer v0.6.0). Run by the EasyGate server over the tunnel:
+# EasyGate - the Zabbix proxy of this gateway (installer v0.6.0; fping from v0.6.1). Run by the EasyGate server over the tunnel:
 #   set        the settings on stdin (KEY=value lines, below); every line is checked, the proxy's own config test
 #              must pass, then the proxy is (re)started or stopped; prints the status line and the settings' hash
 #   status     one line: "zabbix hash=<sha256|none> active=0|1 version=x.y.z lan=<gateway LAN address>"
 #   firewall   the agents' subnets of the settings into the firewall (zabbix-proxy start, after a firewall reload)
+#   rewrite    the proxy's settings file again from the saved settings (the installer, after an upgrade); no restart
 set -uo pipefail
 CONF=/etc/easygate-gateway/zabbix.conf
 PROXY_CONF=/etc/zabbix/zabbix_proxy.conf
@@ -1433,6 +1446,7 @@ DataSenderFrequency=${SEND_SECONDS}
 ProxyConfigFrequency=${CONFIG_SECONDS}
 ListenPort=10051
 Timeout=4
+FpingLocation=$(command -v fping || echo /usr/bin/fping)
 LogSlowQueries=3000
 StatsAllowedIP=127.0.0.1
 TLSConnect=psk
@@ -1474,11 +1488,23 @@ set_conf() {
   sha256sum "$CONF" | cut -d' ' -f1
 }
 
+rewrite() {
+  local ptmp
+  [[ -f "$CONF" ]] || return 0
+  parse "$CONF" || die "the saved settings are not valid; the server sends them again"
+  [[ $ENABLED == 1 ]] || return 0
+  ptmp=$(mktemp /etc/zabbix/.easygate-proxy.XXXXXX)
+  write_proxy_conf "$ptmp"
+  chown root:zabbix "$ptmp"; chmod 640 "$ptmp"
+  mv -f "$ptmp" "$PROXY_CONF"
+}
+
 case "${1:-}" in
   set) set_conf ;;
   status) status ;;
   firewall) firewall ;;
-  *) echo "usage: easygate-zabbix set|status|firewall" >&2; exit 2 ;;
+  rewrite) rewrite ;;
+  *) echo "usage: easygate-zabbix set|status|firewall|rewrite" >&2; exit 2 ;;
 esac
 EOF
 
@@ -1495,6 +1521,8 @@ if install_zabbix; then
   ZBX_ON=0
   [[ -f /etc/easygate-gateway/zabbix.conf ]] && grep -qx 'ENABLED=1' /etc/easygate-gateway/zabbix.conf && ZBX_ON=1
   if (( ZBX_ON )); then
+    # the proxy's settings file again from the saved settings: a new installer may add lines to it (v0.6.1: FpingLocation)
+    /usr/local/sbin/easygate-zabbix rewrite || warn "Zabbix: the proxy's settings could not be rewritten; the server sends them again"
     systemctl restart zabbix-proxy || warn "Zabbix: the proxy did not start (see /var/log/zabbix/zabbix_proxy.log)"
   else
     # installed, but off until the server sends its settings

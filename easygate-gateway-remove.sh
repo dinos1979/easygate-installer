@@ -16,7 +16,7 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.6.0"
+VERSION="0.6.1"
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -60,7 +60,7 @@ This removes the EasyGate configuration from $(hostname):
   - WireGuard tunnel wg0, its keys and /etc/wireguard (the gateway key is destroyed)
   - the tunnel watchdog (and its restart counter), the TCP 443 fallback client and the wg-quick boot settings
   - the local checks (easygate-localcheck, easygate-report.socket), their device list and the results kept on this gateway
-  - the Zabbix proxy (v0.6.0): its settings, key, data and the zabbix-proxy-sqlite3 / zabbix-release packages
+  - the Zabbix proxy (v0.6.0): its settings, key, data and the zabbix-proxy-sqlite3 / zabbix-release packages (and fping, if the installer added it)
   - the EasyGate firewall and NAT rules (the previous firewall is restored)
   - IP forwarding and the EasyGate SSH rules
   - the file services (TFTP, HTTP, SFTP / SCP), the 'files' account and the files in /srv/easygate-files
@@ -103,8 +103,10 @@ remove_zabbix() {
   export DEBIAN_FRONTEND=noninteractive
   local pkgs=()
   for p in zabbix-proxy-sqlite3 zabbix-release; do dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p"); done
+  # v0.6.1: fping only when the installer added it (it was not there before)
+  [[ -e /etc/zabbix/.easygate-fping ]] && dpkg -s fping >/dev/null 2>&1 && [[ "${KEEP_PKGS:-}" != yes ]] && pkgs+=(fping)
   [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
-  rm -f /var/lib/zabbix/zabbix_proxy.db
+  rm -f /var/lib/zabbix/zabbix_proxy.db /etc/zabbix/.easygate-fping
   return 0
 }
 [[ -e /usr/local/sbin/easygate-zabbix ]] || dpkg -s zabbix-proxy-sqlite3 >/dev/null 2>&1 && step "Removed the Zabbix proxy, its settings and key" remove_zabbix
