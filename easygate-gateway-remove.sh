@@ -16,7 +16,9 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.7.0"
+VERSION="0.7.1"
+# v0.7.1: wait for the dpkg lock (Ubuntu's automatic updates may hold it; Nissiblu, 2026-12-14)
+APT_LOCK=(-o DPkg::Lock::Timeout=900)
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -103,7 +105,7 @@ remove_events() {
   for p in snmptrapd rsyslog; do
     [[ -e /etc/easygate-gateway/.added-$p ]] && dpkg -s "$p" >/dev/null 2>&1 && [[ "${KEEP_PKGS:-}" != yes ]] && pkgs+=("$p")
   done
-  [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
+  [[ ${#pkgs[@]} -gt 0 ]] && apt-get "${APT_LOCK[@]}" purge -y -q "${pkgs[@]}" >/dev/null
   rm -f /etc/easygate-gateway/.added-snmptrapd /etc/easygate-gateway/.added-rsyslog
   return 0
 }
@@ -138,7 +140,7 @@ remove_zabbix() {
   [[ -e /etc/zabbix/.easygate-fping ]] && dpkg -s fping >/dev/null 2>&1 && [[ "${KEEP_PKGS:-}" != yes ]] && pkgs+=(fping)
   # v0.7.0: agent 2 only when the installer added it
   [[ -e /etc/zabbix/.easygate-agent2 ]] && dpkg -s zabbix-agent2 >/dev/null 2>&1 && pkgs+=(zabbix-agent2)
-  [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
+  [[ ${#pkgs[@]} -gt 0 ]] && apt-get "${APT_LOCK[@]}" purge -y -q "${pkgs[@]}" >/dev/null
   rm -f /var/lib/zabbix/zabbix_proxy.db /etc/zabbix/.easygate-fping /etc/zabbix/.easygate-agent2
   return 0
 }
@@ -279,7 +281,7 @@ remove_packages() {
   local pkgs=()
   for p in wireguard-tools wireguard tftpd-hpa; do dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p"); done
   [[ ${#pkgs[@]} -eq 0 ]] && return 0
-  apt-get purge -y -q "${pkgs[@]}" >/dev/null
+  apt-get "${APT_LOCK[@]}" purge -y -q "${pkgs[@]}" >/dev/null
 }
 [[ "$KEEP_PKGS" == no ]] && step "Removed the WireGuard package" remove_packages
 

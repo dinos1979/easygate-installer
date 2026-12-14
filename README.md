@@ -10,7 +10,7 @@ Always download a **tagged version** and check its SHA-256 against the value you
 from EasyTech before running it.
 
 ```bash
-VER=v0.7.0
+VER=v0.7.1
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-setup.sh"
 sha256sum easygate-gateway-setup.sh        # must match the published hash for ${VER}
 sudo bash easygate-gateway-setup.sh \
@@ -138,7 +138,7 @@ Run it on the gateway console or over SSH from the LAN (not over the tunnel), lo
 with the site's own admin account:
 
 ```bash
-VER=v0.7.0
+VER=v0.7.1
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-remove.sh"
 sha256sum easygate-gateway-remove.sh       # must match the published hash for ${VER}
 sudo bash easygate-gateway-remove.sh       # asks you to type REMOVE
@@ -157,6 +157,7 @@ whose installer differs from the server.
 
 | Version | SHA-256 |
 |---|---|
+| v0.7.1 | `easygate-gateway-setup.sh` `fa19a833d06c23c46425032e8d070bf32e632d116a90a224939d88dbe1c20be6` — waits for the package lock: when Ubuntu's automatic updates (`unattended-upgrades`) run at the same time, every `apt-get install` / `purge` waits up to 15 minutes (`DPkg::Lock::Timeout`) and `apt-get update` tries again while the package lists are locked, instead of failing at once and skipping Zabbix or syslog / traps (seen on one site with v0.7.0; running the installer again fixed it). Nothing else changed. `easygate-gateway-remove.sh` `04cf4e03083bb433205aaca24ede6f8896c4f5b669c57679d08813526a6746e3` — the same wait for its `apt-get purge`. |
 | v0.7.0 | `easygate-gateway-setup.sh` `b7e8f45d58d3c9dc621e5a77722e7d1dba66002f6bf65e9355749c67a1fccbc5` — syslog (UDP 514) and SNMPv3 informs (UDP 162) from the site's devices, received on the LAN from the approved subnets only and buffered for the server (`easygate-events`, `easygate-snmptrapd`); adds `rsyslog` / `snmptrapd` if missing. Off until the server turns it on. Zabbix agent 2 next to the proxy (gateway health, to the local proxy only) and `easygate-zabbix versions` / `upgrade` for updates started from the portal. Needs EasyGate server v0.7.0<br>`easygate-gateway-remove.sh` `bd8a0731b264894704bfb035c24a5df7816a81c1a47dc3cf9c8344b315a80eef` — also removes the collector, the health timer and agent 2, and `rsyslog` / `snmptrapd` / `zabbix-agent2` when the installer added them |
 | v0.6.1 | `easygate-gateway-setup.sh` `2c19719e9fb6edf438574c872e78ef30a969dd27311209685f2b33ab2f7b54bb` — adds `fping` for the Zabbix ping items (given the raw-socket capability when the zabbix user cannot ping otherwise) and `FpingLocation` in the proxy settings; an upgrade rewrites the proxy settings from the saved ones (`easygate-zabbix rewrite`). Needs EasyGate server v0.6.1<br>`easygate-gateway-remove.sh` `20ca07cd8f3eee152d824f3ea127fe271fa3196f0e760c64ac54904aef845f6d` — also removes `fping` when the installer added it |
 | v0.6.0 | `easygate-gateway-setup.sh` `87b69067b8866c6282ce19bd93ea0a17edbb1c66f3cade6c25eb294870f75561` — Zabbix proxy 8.0 LTS (`zabbix-proxy-sqlite3`, official repository, release package pinned by SHA-256), off until the EasyGate server turns Zabbix on and sends its settings (`easygate-zabbix`); active proxy to the server's tunnel address TCP 10051, TLS-PSK; agents on the LAN TCP 10051 from the approved subnets only. Needs EasyGate server v0.6.0<br>`easygate-gateway-remove.sh` `587adb700468f53796a05d83d83451e63183a1b708b007141367ee9f2afbe1dd` — also removes the Zabbix proxy, its repository, settings and data |

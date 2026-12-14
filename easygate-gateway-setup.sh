@@ -53,8 +53,24 @@
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.7.0"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.7.1"   # = the EasyGate server version (same number in both repositories)
 
+# v0.7.1: Ubuntu's automatic updates (unattended-upgrades) may hold the package lock while this runs (Nissiblu,
+# 2026-12-14: every "apt-get install" failed at once and Zabbix / syslog were skipped). apt waits for the dpkg lock with
+# DPkg::Lock::Timeout; "apt-get update" does not wait for the package lists' lock (tested with apt 3.2), so apt_update
+# tries again while that lock is held (and only then: any other failure is reported at once).
+APT_LOCK=(-o DPkg::Lock::Timeout=900)
+apt_update() {
+  local i err
+  for ((i = 0; i < 90; i++)); do
+    err=$(LC_ALL=C apt-get "${APT_LOCK[@]}" -q update 2>&1 >/dev/null) && return 0
+    [[ "$err" == *"Could not get lock"* ]] || { printf '%s\n' "$err" >&2; return 1; }
+    (( i )) || echo "waiting for the package lists (another apt, e.g. the automatic updates, is running)..." >&2
+    sleep 10
+  done
+  printf '%s\n' "$err" >&2
+  return 1
+}
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
 RESTART_AFTER=180
@@ -218,8 +234,8 @@ log "TCP fallback:     $( (( TCP_PORT > 0 )) && echo "$SERVER:$TCP_PORT when UDP
 # ---- 1. Packages ------------------------------------------------------------
 log "Installing packages..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
-apt-get install -y -q wireguard-tools nftables openssh-server curl unattended-upgrades tftpd-hpa
+apt_update
+apt-get "${APT_LOCK[@]}" install -y -q wireguard-tools nftables openssh-server curl unattended-upgrades tftpd-hpa
 systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
 # file services are started only from the portal (section 8b): never at boot
 systemctl disable --now tftpd-hpa >/dev/null 2>&1 || true
@@ -1364,17 +1380,17 @@ install_zabbix() {
     deb=$(mktemp /tmp/zabbix-release.XXXXXX.deb)
     curl -fsSL --max-time 120 -o "$deb" "https://repo.zabbix.com/zabbix/${ZBX_SERIES}/release/ubuntu/pool/main/z/zabbix-release/${ZBX_RELEASE//+/%2B}" || { rm -f "$deb"; return 1; }
     echo "${ZBX_RELEASE_SHA256}  $deb" | sha256sum -c --quiet || { rm -f "$deb"; warn "Zabbix: the repository package does not match its pinned hash"; return 1; }
-    dpkg -i "$deb" >/dev/null || { rm -f "$deb"; return 1; }
+    apt-get "${APT_LOCK[@]}" install -y -q "$deb" >/dev/null || { rm -f "$deb"; return 1; }
     rm -f "$deb"
-    apt-get update -q >/dev/null || return 1
+    apt_update || return 1
   fi
   # --force-confold: the proxy's settings file is EasyGate's (easygate-zabbix writes it); a package update keeps it
-  apt-get install -y -q -o Dpkg::Options::=--force-confold zabbix-proxy-sqlite3 >/dev/null || return 1
+  apt-get "${APT_LOCK[@]}" install -y -q -o Dpkg::Options::=--force-confold zabbix-proxy-sqlite3 >/dev/null || return 1
   install -d -o zabbix -g zabbix -m 750 /var/lib/zabbix
   # v0.6.1: fping for the templates' ping items (icmpping, icmppingloss, icmppingsec); found missing on Flamingo, 2026-12-13.
   # The removal script takes it away again only when this installer added it (the marker).
   if ! command -v fping >/dev/null; then
-    apt-get install -y -q fping >/dev/null || { warn "Zabbix: fping could not be installed; the ping items stay unsupported"; return 0; }
+    apt-get "${APT_LOCK[@]}" install -y -q fping >/dev/null || { warn "Zabbix: fping could not be installed; the ping items stay unsupported"; return 0; }
     : > /etc/zabbix/.easygate-fping
   fi
   # the proxy runs as zabbix: fping must be able to send ICMP for it (unprivileged ICMP, or the raw-socket capability)
@@ -1384,7 +1400,7 @@ install_zabbix() {
   # v0.7.0 (M1 part 6): Zabbix agent 2 for the gateway's own health (disk, memory, units, tunnel). It sends only to this
   # gateway's proxy on 127.0.0.1 and listens on 127.0.0.1 only; off while the proxy is off. Removed again only if added here.
   if ! dpkg -s zabbix-agent2 >/dev/null 2>&1; then
-    if apt-get install -y -q -o Dpkg::Options::=--force-confold zabbix-agent2 >/dev/null; then
+    if apt-get "${APT_LOCK[@]}" install -y -q -o Dpkg::Options::=--force-confold zabbix-agent2 >/dev/null; then
       : > /etc/zabbix/.easygate-agent2
     else
       warn "Zabbix: agent 2 could not be installed; the gateway's own health is not read"
@@ -1563,6 +1579,22 @@ rewrite() {
   agent_write
 }
 
+# v0.7.1: Ubuntu's automatic updates (unattended-upgrades) may hold the package lock while this runs (Nissiblu,
+# 2026-12-14: every "apt-get install" failed at once and Zabbix / syslog were skipped). apt waits for the dpkg lock with
+# DPkg::Lock::Timeout; "apt-get update" does not wait for the package lists' lock (tested with apt 3.2), so apt_update
+# tries again while that lock is held (and only then: any other failure is reported at once).
+APT_LOCK=(-o DPkg::Lock::Timeout=900)
+apt_update() {
+  local i err
+  for ((i = 0; i < 90; i++)); do
+    err=$(LC_ALL=C apt-get "${APT_LOCK[@]}" -q update 2>&1 >/dev/null) && return 0
+    [[ "$err" == *"Could not get lock"* ]] || { printf '%s\n' "$err" >&2; return 1; }
+    (( i )) || echo "waiting for the package lists (another apt, e.g. the automatic updates, is running)..." >&2
+    sleep 10
+  done
+  printf '%s\n' "$err" >&2
+  return 1
+}
 # ---- Zabbix package updates (v0.7.0; managed by the EasyGate server: it chooses the version, the user presses Update) ----
 zpkgs() { dpkg-query -W -f='${Package} ${Status}\n' 'zabbix-*' 2>/dev/null | awk '$NF=="installed" && $1!="zabbix-release"{print $1}'; }
 upstream() { if [[ "${1:-}" =~ ^[0-9]+:([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]+$ ]]; then echo "${BASH_REMATCH[1]}"; else echo none; fi; }
@@ -1572,7 +1604,7 @@ newest() {   # newest <pkg> [x.y.z]: the full version from the Zabbix repository
 }
 pkg_lines() { local p; for p in $(zpkgs); do echo "pkg $p installed=$(upstream "$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)") candidate=$(upstream "$(newest "$p")")"; done; }
 versions() {   # "series 8.0", then per package "pkg <name> installed=<x.y.z|none> candidate=<x.y.z|none>"
-  apt-get update -q >/dev/null 2>&1 || echo "warning: the package lists could not be read" >&2
+  apt_update || echo "warning: the package lists could not be read" >&2
   echo "series $(series)"
   pkg_lines
 }
@@ -1580,7 +1612,7 @@ upgrade() {    # upgrade <x.y.z>: every Zabbix package here to exactly that vers
   local want=${1:-} s p full cur args=()
   s=$(series)
   [[ -n "$s" && "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]{1,3}$ && "${want%.*}" == "$s" ]] || die "refused: $want is not a version of the installed series ${s:-?}"
-  apt-get update -q >/dev/null 2>&1 || die "the package lists could not be read"
+  apt_update || die "the package lists could not be read"
   for p in $(zpkgs); do
     full=$(newest "$p" "$want")
     [[ -n "$full" ]] || die "$p $want is not in the Zabbix repository"
@@ -1589,7 +1621,7 @@ upgrade() {    # upgrade <x.y.z>: every Zabbix package here to exactly that vers
     args+=("$p=$full")
   done
   (( ${#args[@]} )) || die "no Zabbix package is installed here"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold "${args[@]}" >/dev/null || die "the update failed (apt-get install)"
+  DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK[@]}" install -y -q -o Dpkg::Options::=--force-confold "${args[@]}" >/dev/null || die "the update failed (apt-get install)"
   for p in zabbix-proxy zabbix-agent2; do
     if systemctl is-enabled --quiet "$p" 2>/dev/null; then systemctl restart "$p" || die "$p did not start after the update"; fi
   done
@@ -1704,7 +1736,7 @@ install_events() {
   dpkg -s rsyslog >/dev/null 2>&1 || missing+=(rsyslog)
   dpkg -s snmptrapd >/dev/null 2>&1 || missing+=(snmptrapd)
   if (( ${#missing[@]} )); then
-    apt-get install -y -q "${missing[@]}" >/dev/null || return 1
+    apt-get "${APT_LOCK[@]}" install -y -q "${missing[@]}" >/dev/null || return 1
     # the removal script takes away only what this installer added
     mkdir -p /etc/easygate-gateway
     for p in "${missing[@]}"; do : > "/etc/easygate-gateway/.added-$p"; done
