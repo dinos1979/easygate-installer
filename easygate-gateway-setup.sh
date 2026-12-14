@@ -44,11 +44,16 @@
 # the site's switches and receives the Zabbix agents of its servers on TCP 10051 (site subnets only).
 # From v0.6.1 fping is installed with it (the ping items of the Zabbix templates need it).
 #
+# From v0.7.0 the gateway receives the syslog (UDP 514) and SNMPv3 informs (UDP 162) of the site's
+# devices (section 8e, rsyslog + snmptrapd), keeps them and the server reads them through the tunnel.
+# Off until the server sends its settings (portal: Administration > Settings > Monitoring > Syslog and
+# traps); only the site's subnets are let in.
+#
 # At the end it prints an ENROLLMENT CODE (EG1....) to paste into the portal:
 # it carries the gateway WireGuard key, site IP, LAN and the SSH host key.
 # =============================================================================
 set -euo pipefail
-VERSION="0.6.1"   # = the EasyGate server version (same number in both repositories)
+VERSION="0.7.0"   # = the EasyGate server version (same number in both repositories)
 
 # ---- Defaults ---------------------------------------------------------------
 TENANT_ID=1
@@ -302,6 +307,9 @@ table inet easygate {
   # v0.6.0: the site's subnets whose Zabbix agents may send to the proxy on this gateway (section 8d). Filled by
   # easygate-zabbix from the server's settings; empty (closed) until Zabbix is turned on for this site.
   set zabbix_src { type ipv4_addr; flags interval; auto-merge; }
+  # v0.7.0: the site's subnets whose devices may send syslog / SNMP informs to this gateway (section 8e). Filled by
+  # easygate-events from the server's settings; empty (closed) until syslog and traps are turned on for this site.
+  set events_src { type ipv4_addr; flags interval; auto-merge; }
 
   chain input {
     type filter hook input priority filter; policy drop;
@@ -317,6 +325,7 @@ table inet easygate {
     iifname \$LAN_IF udp sport 67 udp dport 68 accept              # DHCP replies
     iifname \$LAN_IF jump files_in                                 # file services, only while started (section 8b)
     iifname \$LAN_IF ip saddr @zabbix_src tcp dport 10051 accept   # Zabbix agents (active) send to the proxy (section 8d)
+    iifname \$LAN_IF ip saddr @events_src udp dport { 162, 514 } accept   # syslog and SNMP informs of the site's devices (section 8e)
   }
 
   # Filled by easygate-files start (TFTP / HTTP / SFTP-SCP ports) and emptied by stop. Empty after every boot.
@@ -1243,11 +1252,18 @@ read_log() {
 }
 
 # One request from the server through the tunnel (easygate-report@.service, stdin / stdout = the connection):
-# "R <after> <max>" -> the lines of "read", gzip'ed (an empty answer is an empty gzip stream). Anything else: closed.
+# "R <after> <max>" -> the lines of "read", gzip'ed (an empty answer is an empty gzip stream). v0.7.0: "E <after> <max>" -> the
+# syslog / trap buffer (easygate-events read), gzip'ed. Anything else: closed.
 serve() {
   local req
   IFS= read -r -t 5 req || exit 0
   req=${req%$'\r'}
+  # v0.7.0: "E <after> <max>" = the syslog / trap buffer (easygate-events read)
+  if [[ "$req" =~ ^E\ ([0-9]{1,15})\ ([0-9]{1,5})$ ]]; then
+    [[ -x /usr/local/sbin/easygate-events ]] || exit 0
+    /usr/local/sbin/easygate-events read "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | gzip -c -1
+    exit 0
+  fi
   [[ "$req" =~ ^R\ ([0-9]{1,15})\ ([0-9]{1,5})$ ]] || exit 0
   ( read_log "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" ) | gzip -c -1
 }
@@ -1365,6 +1381,15 @@ install_zabbix() {
   if ! runuser -u zabbix -- fping -q -c1 -t500 127.0.0.1 >/dev/null 2>&1; then
     setcap cap_net_raw+ep "$(command -v fping)" 2>/dev/null || warn "Zabbix: fping cannot send ICMP as the zabbix user"
   fi
+  # v0.7.0 (M1 part 6): Zabbix agent 2 for the gateway's own health (disk, memory, units, tunnel). It sends only to this
+  # gateway's proxy on 127.0.0.1 and listens on 127.0.0.1 only; off while the proxy is off. Removed again only if added here.
+  if ! dpkg -s zabbix-agent2 >/dev/null 2>&1; then
+    if apt-get install -y -q -o Dpkg::Options::=--force-confold zabbix-agent2 >/dev/null; then
+      : > /etc/zabbix/.easygate-agent2
+    else
+      warn "Zabbix: agent 2 could not be installed; the gateway's own health is not read"
+    fi
+  fi
   return 0
 }
 
@@ -1376,10 +1401,15 @@ put 755 /usr/local/sbin/easygate-zabbix <<'EOF'
 #   status     one line: "zabbix hash=<sha256|none> active=0|1 version=x.y.z lan=<gateway LAN address>"
 #   firewall   the agents' subnets of the settings into the firewall (zabbix-proxy start, after a firewall reload)
 #   rewrite    the proxy's settings file again from the saved settings (the installer, after an upgrade); no restart
+#   versions   (v0.7.0) the series and, per Zabbix package, the installed and the newest version of the Zabbix repository
+#   upgrade V  (v0.7.0) every Zabbix package to exactly version V of the installed series (chosen by the server); never down
+# From v0.7.0 the proxy's settings also start Zabbix agent 2 for the gateway's own health (host eg-gwh-<id>, to this
+# proxy on 127.0.0.1); it stops with the proxy.
 set -uo pipefail
 CONF=/etc/easygate-gateway/zabbix.conf
 PROXY_CONF=/etc/zabbix/zabbix_proxy.conf
 PSK_FILE=/etc/zabbix/easygate-proxy.psk
+AGENT_CONF=/etc/zabbix/zabbix_agent2.conf
 die() { echo "$*" >&2; exit 3; }
 num() { [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
 
@@ -1427,7 +1457,9 @@ status() {
   systemctl is-active --quiet zabbix-proxy && active=1
   ver=$(zabbix_proxy -V 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
   lan=$(lan_ip)
-  echo "zabbix hash=$h active=$active version=${ver:-none} lan=${lan:-none}"
+  local agent=0
+  systemctl is-active --quiet zabbix-agent2 && agent=1
+  echo "zabbix hash=$h active=$active version=${ver:-none} lan=${lan:-none} agent=$agent"
 }
 
 write_proxy_conf() {   # write_proxy_conf <file>
@@ -1455,6 +1487,35 @@ TLSPSKFile=${PSK_FILE}
 CONF
 }
 
+write_agent_conf() {   # write_agent_conf <file>: agent 2 of the gateway itself, to its own proxy only
+  cat > "$1" <<CONF
+# EasyGate: written by easygate-zabbix. The gateway's own health, sent to this gateway's proxy. Changes here are overwritten.
+Hostname=${NAME/eg-gw-/eg-gwh-}
+Server=127.0.0.1
+ServerActive=127.0.0.1:10051
+ListenIP=127.0.0.1
+ListenPort=10050
+PidFile=/run/zabbix/zabbix_agent2.pid
+LogFile=/var/log/zabbix/zabbix_agent2.log
+LogFileSize=10
+Include=/etc/zabbix/zabbix_agent2.d/plugins.d/*.conf
+Include=/etc/zabbix/zabbix_agent2.d/easygate-*.conf
+CONF
+}
+
+agent_write() {   # the agent's settings file (no restart); nothing when agent 2 is not installed
+  command -v zabbix_agent2 >/dev/null || return 0
+  local t; t=$(mktemp /etc/zabbix/.easygate-agent.XXXXXX)
+  write_agent_conf "$t"; chown root:zabbix "$t"; chmod 640 "$t"; mv -f "$t" "$AGENT_CONF"
+}
+
+agent_start() {
+  command -v zabbix_agent2 >/dev/null || return 0
+  agent_write
+  systemctl enable zabbix-agent2 >/dev/null 2>&1
+  systemctl restart zabbix-agent2 || echo "warning: Zabbix agent 2 did not start (see /var/log/zabbix/zabbix_agent2.log)" >&2
+}
+
 set_conf() {
   local tmp ptmp ktmp out
   mkdir -p "${CONF%/*}"
@@ -1478,9 +1539,11 @@ set_conf() {
     chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
     systemctl enable zabbix-proxy >/dev/null 2>&1
     systemctl restart zabbix-proxy || die "the Zabbix proxy did not start (see /var/log/zabbix/zabbix_proxy.log)"
+    agent_start
   else
     systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
     rm -f "$PSK_FILE"
+    systemctl disable --now zabbix-agent2 >/dev/null 2>&1 || true
     chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
   fi
   firewall
@@ -1497,6 +1560,42 @@ rewrite() {
   write_proxy_conf "$ptmp"
   chown root:zabbix "$ptmp"; chmod 640 "$ptmp"
   mv -f "$ptmp" "$PROXY_CONF"
+  agent_write
+}
+
+# ---- Zabbix package updates (v0.7.0; managed by the EasyGate server: it chooses the version, the user presses Update) ----
+zpkgs() { dpkg-query -W -f='${Package} ${Status}\n' 'zabbix-*' 2>/dev/null | awk '$NF=="installed" && $1!="zabbix-release"{print $1}'; }
+upstream() { if [[ "${1:-}" =~ ^[0-9]+:([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]+$ ]]; then echo "${BASH_REMATCH[1]}"; else echo none; fi; }
+series() { local r; r=$(dpkg-query -W -f='${Version}' zabbix-release 2>/dev/null); [[ "$r" =~ ^[0-9]+:([0-9]+\.[0-9]+)- ]] && echo "${BASH_REMATCH[1]}"; }
+newest() {   # newest <pkg> [x.y.z]: the full version from the Zabbix repository (the newest, or the one of that upstream version)
+  apt-cache madison "$1" 2>/dev/null | awk -F' [|] ' -v p="$1" -v w="${2:-}" '{gsub(/ /,"",$1)} $1==p && $3 ~ /repo\.zabbix\.com\/zabbix\// && (w=="" || index($2, ":" w "-")==index($2, ":")) {print $2; exit}'
+}
+pkg_lines() { local p; for p in $(zpkgs); do echo "pkg $p installed=$(upstream "$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)") candidate=$(upstream "$(newest "$p")")"; done; }
+versions() {   # "series 8.0", then per package "pkg <name> installed=<x.y.z|none> candidate=<x.y.z|none>"
+  apt-get update -q >/dev/null 2>&1 || echo "warning: the package lists could not be read" >&2
+  echo "series $(series)"
+  pkg_lines
+}
+upgrade() {    # upgrade <x.y.z>: every Zabbix package here to exactly that version of this gateway's series; never down
+  local want=${1:-} s p full cur args=()
+  s=$(series)
+  [[ -n "$s" && "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]{1,3}$ && "${want%.*}" == "$s" ]] || die "refused: $want is not a version of the installed series ${s:-?}"
+  apt-get update -q >/dev/null 2>&1 || die "the package lists could not be read"
+  for p in $(zpkgs); do
+    full=$(newest "$p" "$want")
+    [[ -n "$full" ]] || die "$p $want is not in the Zabbix repository"
+    cur=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)
+    dpkg --compare-versions "$cur" gt "$full" && die "refused: $p $(upstream "$cur") is newer than $want"
+    args+=("$p=$full")
+  done
+  (( ${#args[@]} )) || die "no Zabbix package is installed here"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold "${args[@]}" >/dev/null || die "the update failed (apt-get install)"
+  for p in zabbix-proxy zabbix-agent2; do
+    if systemctl is-enabled --quiet "$p" 2>/dev/null; then systemctl restart "$p" || die "$p did not start after the update"; fi
+  done
+  echo "series $s"
+  pkg_lines
+  status
 }
 
 case "${1:-}" in
@@ -1504,8 +1603,57 @@ case "${1:-}" in
   status) status ;;
   firewall) firewall ;;
   rewrite) rewrite ;;
-  *) echo "usage: easygate-zabbix set|status|firewall|rewrite" >&2; exit 2 ;;
+  versions) versions ;;
+  upgrade) upgrade "${2:-}" ;;
+  *) echo "usage: easygate-zabbix set|status|firewall|rewrite|versions|upgrade <x.y.z>" >&2; exit 2 ;;
 esac
+EOF
+
+# v0.7.0: the gateway's own health values that need root (the tunnel), written every minute for agent 2 (runs as zabbix)
+put 755 /usr/local/sbin/easygate-health <<'EOF'
+#!/usr/bin/env bash
+# EasyGate - writes /run/easygate/health (key=value) every minute for Zabbix agent 2 (UserParameter easygate.health[key]):
+#   version          the installer version of this gateway
+#   wg_handshake_age seconds since the tunnel's last handshake (-1 = none yet)
+#   events_enabled   1 = the server turned the syslog / traps collector on (its settings), 0 = off
+#   events_on        1 = syslog / traps collector on (easygate-events), 0 = off
+#   events_age       seconds since the collector's buffer last grew (-1 = empty)
+set -uo pipefail
+export LC_ALL=C
+d=/run/easygate; mkdir -p "$d"; chmod 755 "$d"
+now=$(date +%s)
+hs=$(wg show wg0 latest-handshakes 2>/dev/null | awk 'BEGIN{m=0} $2>m{m=$2} END{print m+0}')
+if [[ -z "$hs" || "$hs" == 0 ]]; then hs=-1; else hs=$((now - hs)); fi
+on=0; systemctl is-active --quiet easygate-events && on=1
+en=0; grep -qx 'ENABLED=1' /etc/easygate-gateway/events.conf 2>/dev/null && en=1
+age=-1; f=/var/lib/easygate-gateway/events.log
+[[ -s "$f" ]] && age=$((now - $(stat -c %Y "$f")))
+t=$(mktemp "$d/.health.XXXXXX")
+printf 'version=%s\nwg_handshake_age=%s\nevents_enabled=%s\nevents_on=%s\nevents_age=%s\n' "$(cat /etc/easygate-gateway.version 2>/dev/null)" "$hs" "$en" "$on" "$age" > "$t"
+chmod 644 "$t"; mv -f "$t" "$d/health"
+EOF
+put 644 /etc/systemd/system/easygate-health.service <<'EOF'
+[Unit]
+Description=EasyGate gateway health values for Zabbix agent 2
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/easygate-health
+EOF
+put 644 /etc/systemd/system/easygate-health.timer <<'EOF'
+[Unit]
+Description=EasyGate gateway health values every minute
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5
+[Install]
+WantedBy=timers.target
+EOF
+mkd 755 /etc/zabbix/zabbix_agent2.d
+put 644 /etc/zabbix/zabbix_agent2.d/easygate-health.conf <<'EOF'
+# EasyGate: the gateway's own values (written every minute by easygate-health). Keys: version, wg_handshake_age,
+# events_enabled, events_on, events_age. The key is a word only (the agent refuses other characters in parameters).
+UserParameter=easygate.health[*],sed -n 's/^$1=//p' /run/easygate/health
 EOF
 
 mkd 755 /etc/systemd/system/zabbix-proxy.service.d
@@ -1524,15 +1672,364 @@ if install_zabbix; then
     # the proxy's settings file again from the saved settings: a new installer may add lines to it (v0.6.1: FpingLocation)
     /usr/local/sbin/easygate-zabbix rewrite || warn "Zabbix: the proxy's settings could not be rewritten; the server sends them again"
     systemctl restart zabbix-proxy || warn "Zabbix: the proxy did not start (see /var/log/zabbix/zabbix_proxy.log)"
+    if command -v zabbix_agent2 >/dev/null; then
+      systemctl enable zabbix-agent2 >/dev/null 2>&1
+      systemctl restart zabbix-agent2 || warn "Zabbix: agent 2 did not start (see /var/log/zabbix/zabbix_agent2.log)"
+    fi
   else
     # installed, but off until the server sends its settings
     systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
+    systemctl disable --now zabbix-agent2 >/dev/null 2>&1 || true
   fi
   /usr/local/sbin/easygate-zabbix firewall || true
+  systemctl daemon-reload
+  systemctl enable --now easygate-health.timer >/dev/null 2>&1 || warn "the gateway's health values timer did not start"
   ZABBIX_STATE="Zabbix proxy $(zabbix_proxy -V 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) installed ($( (( ZBX_ON )) && echo running || echo "off until the server turns it on"))"
 else
   warn "Zabbix: the proxy could not be installed (repo.zabbix.com reachable?). Everything else works; run the installer again later."
   ZABBIX_STATE="not installed (run the installer again)"
+fi
+
+# ---- 8e. Syslog and SNMP traps of the site's devices (v0.7.0) -----------------
+# The user, 2026-12-14 (M1 part 5): EasyGate's own collector, SNMPv3 informs, syslog "notice" and above. The site's
+# switches send syslog (UDP 514) and SNMPv3 informs (UDP 162) to this gateway's LAN address; only the site's subnets
+# are let in (set events_src, filled from the server's settings). rsyslog hands the messages to easygate-events through
+# a pipe, snmptrapd hands each inform to it; it numbers them in a buffer (kept KEEP_HOURS / MAX_MB, also while the
+# tunnel is down) and the server reads them through the tunnel (easygate-report.socket, "E <after> <max>"). Installed
+# here, but off until the server sends its settings (portal: Administration > Settings > Monitoring > Syslog and traps):
+# the highest syslog level kept, the buffer, the SNMPv3 users of the customer's SNMP profiles and the engine ID.
+EVENTS_STATE="off until the server turns it on"
+install_events() {
+  local missing=()
+  dpkg -s rsyslog >/dev/null 2>&1 || missing+=(rsyslog)
+  dpkg -s snmptrapd >/dev/null 2>&1 || missing+=(snmptrapd)
+  if (( ${#missing[@]} )); then
+    apt-get install -y -q "${missing[@]}" >/dev/null || return 1
+    # the removal script takes away only what this installer added
+    mkdir -p /etc/easygate-gateway
+    for p in "${missing[@]}"; do : > "/etc/easygate-gateway/.added-$p"; done
+  fi
+  # the package's own trap daemon is not used (EasyGate runs its own unit with its own settings)
+  systemctl disable --now snmptrapd.service snmptrapd.socket >/dev/null 2>&1 || true
+  systemctl mask snmptrapd.service snmptrapd.socket >/dev/null 2>&1 || true
+  return 0
+}
+
+put 755 /usr/local/sbin/easygate-events <<'EOF'
+#!/usr/bin/env bash
+# EasyGate - syslog and SNMP traps of the site's devices (installer v0.7.0). Run by the EasyGate server over the tunnel,
+# by rsyslog / snmptrapd and by its own service:
+#   set                the settings on stdin (KEY=value and USER lines, below); every line is checked; rsyslog and the
+#                      trap daemon are set up again only when their part changed; prints the status line and the hash
+#   status             one line: "events hash=<sha256|none> on=0|1 syslog=0|1 traps=0|1 seq=<n> lines=<n> bytes=<n> first=<epoch> lan=<LAN address>"
+#   firewall           the senders' subnets of the settings into the firewall (set events_src)
+#   follow             the loop (easygate-events.service): rsyslog's pipe into the buffer, the buffer trimmed
+#   trap               snmptrapd's traphandle: one notification on stdin into the buffer
+#   read <after> <max> "L <last number>", then the buffer lines after <after> (at most <max>)
+# Buffer lines: "<seq> <epoch> S <ip> <severity> <facility> <message>" and "<seq> <epoch> T <ip> <oid value | oid value ...>".
+set -uo pipefail
+export LC_ALL=C
+CONF=/etc/easygate-gateway/events.conf
+DIR=/var/lib/easygate-gateway
+LOG=$DIR/events.log; SEQF=$DIR/events.seq; LOCK=$DIR/events.lock
+PIPE=/var/log/easygate/events.pipe
+RSYSLOG_CONF=/etc/rsyslog.d/30-easygate-events.conf
+TRAPD_CONF=/etc/easygate-gateway/snmptrapd.conf
+TRAPD_DIR=$DIR/snmptrapd
+die() { echo "$*" >&2; exit 3; }
+num() { [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( 10#$1 >= $2 && 10#$1 <= $3 )); }
+
+# parse <file>: ENABLED MAX_SEV KEEP_HOURS MAX_MB NETS ENGINE and the USER lines; 1 = a wrong line
+parse() {
+  ENABLED=0; MAX_SEV=5; KEEP_HOURS=72; MAX_MB=20; NETS=""; ENGINE=""; U_LINES=()
+  [[ -r "$1" ]] || return 0
+  local line k v n
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" =~ ^USER\ ([A-Za-z0-9._-]{1,32})\ (priv|auth)\ (MD5|SHA|SHA-256)\ ([0-9a-f]{16,254})\ (-|DES|AES|AES-256)\ (-|[0-9a-f]{16,254})$ ]]; then
+      [[ ${BASH_REMATCH[2]} == auth || ( ${BASH_REMATCH[5]} != - && ${BASH_REMATCH[6]} != - ) ]] || return 1
+      (( ${#U_LINES[@]} < 20 )) || return 1
+      U_LINES+=("$line"); continue
+    fi
+    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || return 1
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    case "$k" in
+      ENABLED) [[ "$v" =~ ^[01]$ ]] || return 1; ENABLED=$v ;;
+      MAX_SEV) [[ "$v" =~ ^[0-7]$ ]] || return 1; MAX_SEV=$v ;;
+      KEEP_HOURS) num "$v" 1 168 || return 1; KEEP_HOURS=$((10#$v)) ;;
+      MAX_MB) num "$v" 1 200 || return 1; MAX_MB=$((10#$v)) ;;
+      ENGINE) [[ "$v" =~ ^[a-z0-9-]{4,27}$ ]] || return 1; ENGINE=$v ;;
+      NETS) for n in $v; do [[ "$n" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1; done; NETS=$v ;;
+      *) return 1 ;;
+    esac
+  done < "$1"
+  if [[ $ENABLED == 1 ]]; then [[ -n "$ENGINE" && -n "$NETS" ]] || return 1; fi
+  return 0
+}
+
+load() { parse "$CONF" || { logger -t easygate-events "the settings have a wrong line: not used"; ENABLED=0; }; }
+
+firewall() {
+  nft list set inet easygate events_src >/dev/null 2>&1 || return 0   # a firewall from before v0.7.0: nothing to open
+  nft flush set inet easygate events_src
+  load
+  if [[ $ENABLED == 1 && -n "$NETS" ]]; then nft add element inet easygate events_src "{ ${NETS// /, } }"; fi
+  return 0
+}
+
+# Lines "<epoch> ..." from stdin into the buffer as "<seq> <epoch> ...", under the lock.
+append() {
+  mkdir -p "$DIR"
+  (
+    flock 9
+    local s=0 line
+    [[ -r "$SEQF" ]] && read -r s < "$SEQF"
+    [[ "$s" =~ ^[0-9]{1,15}$ ]] || s=0
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      s=$((s + 1)); printf '%s %s\n' "$s" "$line" >> "$LOG"
+    done
+    printf '%s\n' "$s" > "$SEQF"
+    chmod 600 "$LOG" "$SEQF" 2>/dev/null
+  ) 9>"$LOCK"
+}
+
+# Older than KEEP_HOURS, then above MAX_MB (oldest first): dropped.
+trim() {
+  (
+    flock 9
+    [[ -s "$LOG" ]] || exit 0
+    local cut max first size
+    cut=$(( $(date +%s) - KEEP_HOURS * 3600 )); max=$(( MAX_MB * 1024 * 1024 ))
+    read -r _ first _ < "$LOG"; size=$(stat -c %s "$LOG")
+    (( ${first:-0} < cut || size > max )) || exit 0
+    awk -v c="$cut" '$2 + 0 >= c' "$LOG" > "$LOG.tmp"
+    if (( $(stat -c %s "$LOG.tmp") > max )); then tail -c "$max" "$LOG.tmp" | tail -n +2 > "$LOG.tmp2"; mv -f "$LOG.tmp2" "$LOG.tmp"; fi
+    chmod 600 "$LOG.tmp"; mv -f "$LOG.tmp" "$LOG"
+  ) 9>"$LOCK"
+}
+
+# rsyslog's lines "<epoch> <ip> <severity> <facility> <message>" -> "<epoch> S <ip> <severity> <facility> <message>"
+# (checked; control characters made spaces; the message cut at 1000 characters; above MAX_SEV dropped)
+syslog_lines() {
+  LC_ALL=C awk -v m="$MAX_SEV" '
+    $1 ~ /^[0-9]+$/ && length($1) <= 11 && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $3 ~ /^[0-7]$/ && $3 + 0 <= m + 0 && $4 ~ /^[0-9]+$/ && length($4) <= 2 {
+      msg = $0
+      for (i = 1; i <= 4; i++) { sub(/^[^ ]* /, "", msg) }
+      gsub(/[^ -~]/, " ", msg)
+      if (length(msg) > 1000) msg = substr(msg, 1, 1000)
+      printf "%s S %s %s %s %s\n", $1, $2, $3, $4, msg
+    }'
+}
+
+follow() {
+  local line batch now last_trim=0
+  mkdir -p "$DIR" "${PIPE%/*}"
+  [[ -p "$PIPE" ]] || { rm -f "$PIPE"; mkfifo "$PIPE"; }
+  # rsyslog writes as its own user (syslog); nobody else may
+  chown root:syslog "$PIPE" 2>/dev/null || true; chmod 620 "$PIPE"
+  exec 3<>"$PIPE"
+  load
+  while true; do
+    batch=""
+    if IFS= read -r -t 5 line <&3; then
+      batch=$line$'\n'
+      local n=1
+      while (( n < 500 )) && IFS= read -r -t 0.2 line <&3; do batch+=$line$'\n'; n=$((n + 1)); done
+      [[ $ENABLED == 1 ]] && printf '%s' "$batch" | syslog_lines | append
+    fi
+    now=$(date +%s)
+    if (( now - last_trim >= 600 )); then load; trim; last_trim=$now; fi
+  done
+}
+
+# snmptrapd's traphandle: host name, "UDP: [a.b.c.d]:port->[...]:162", then "OID value" lines
+trap_in() {
+  local host addr ip line text="" n=0
+  IFS= read -r host || exit 0
+  IFS= read -r addr || exit 0
+  [[ "$addr" =~ \[([0-9]{1,3}(\.[0-9]{1,3}){3})\] ]] || exit 0
+  ip=${BASH_REMATCH[1]}
+  while IFS= read -r line; do
+    (( n < 40 )) || continue
+    line=${line//[^ -~]/ }
+    text+="${text:+ | }$line"; n=$((n + 1))
+  done
+  load
+  [[ $ENABLED == 1 ]] || exit 0
+  printf '%s T %s %s\n' "$(date +%s)" "$ip" "${text:0:2000}" | append
+}
+
+read_log() {
+  [[ "${1:-}" =~ ^[0-9]{1,15}$ && "${2:-}" =~ ^[0-9]{1,5}$ ]] || { echo "usage: read <after> <max>" >&2; exit 2; }
+  local s=0
+  [[ -r "$SEQF" ]] && read -r s < "$SEQF"
+  [[ "$s" =~ ^[0-9]{1,15}$ ]] || s=0
+  echo "L $s"
+  [[ -s "$LOG" ]] || exit 0
+  ( flock -s 9; awk -v a="$1" '$1 + 0 > a + 0' "$LOG" | head -n $(( $2 + 1 )) ) 9>"$LOCK"
+}
+
+lan_ip() {
+  local dev
+  dev=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n "$dev" ]] && ip -4 -o addr show dev "$dev" | awk 'NR==1{split($4,a,"/"); print a[1]}'
+}
+
+status() {
+  local h=none on=0 sy=0 tr=0 s=0 lines=0 bytes=0 first=0 lan
+  [[ -f "$CONF" ]] && h=$(sha256sum "$CONF" | cut -d' ' -f1)
+  load; on=$ENABLED
+  [[ -f "$RSYSLOG_CONF" ]] && systemctl is-active --quiet rsyslog && systemctl is-active --quiet easygate-events && sy=1
+  systemctl is-active --quiet easygate-snmptrapd && tr=1
+  [[ -r "$SEQF" ]] && read -r s < "$SEQF"
+  if [[ -s "$LOG" ]]; then lines=$(wc -l < "$LOG"); bytes=$(stat -c %s "$LOG"); read -r _ first _ < "$LOG"; fi
+  lan=$(lan_ip)
+  echo "events hash=$h on=$on syslog=$sy traps=$tr seq=${s:-0} lines=$lines bytes=$bytes first=${first:-0} lan=${lan:-none}"
+}
+
+unhex() { local h=$1 out=""; while [[ -n "$h" ]]; do out+="\\x${h:0:2}"; h=${h:2}; done; printf '%b' "$out"; }
+quote() { local v=${1//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+
+write_rsyslog() {   # write_rsyslog <file>
+  cat > "$1" <<CONF
+# EasyGate: written by easygate-events from the EasyGate server's settings. Changes here are overwritten.
+# The site's devices send syslog here (UDP 514; the firewall lets in only the site's subnets). Levels 0-${MAX_SEV} go to
+# easygate-events (its pipe), nothing of it into the gateway's own logs.
+module(load="imudp")
+template(name="easygate_events" type="string" string="%timegenerated:::date-unixtimestamp% %fromhost-ip% %syslogseverity% %syslogfacility% %rawmsg-after-pri%\n")
+ruleset(name="easygate_events") {
+  if \$syslogseverity <= ${MAX_SEV} then {
+    action(type="ompipe" pipe="${PIPE}" template="easygate_events" queue.type="LinkedList" queue.size="20000" action.resumeRetryCount="-1")
+  }
+  stop
+}
+input(type="imudp" port="514" ruleset="easygate_events" rateLimit.interval="10" rateLimit.burst="5000")
+CONF
+}
+
+write_trapd() {   # write_trapd <file>
+  local line name level ap ak pp pk
+  {
+    echo "# EasyGate: written by easygate-events from the EasyGate server's settings. Changes here are overwritten."
+    echo "# SNMPv3 informs only (the users of the customer's SNMP profiles); no community, nothing logged here."
+    echo "engineID $ENGINE"
+    echo "disableAuthorization no"
+    echo "doNotLogTraps yes"
+    for line in "${U_LINES[@]}"; do
+      read -r _ name level ap ak pp pk <<<"$line"
+      if [[ $level == priv ]]; then
+        echo "createUser $name $ap $(quote "$(unhex "$ak")") $pp $(quote "$(unhex "$pk")")"
+      else
+        echo "createUser $name $ap $(quote "$(unhex "$ak")")"
+      fi
+      echo "authUser execute $name $level"
+    done
+    echo "traphandle default /usr/local/sbin/easygate-events trap"
+  } > "$1"
+}
+
+same() { [[ -f "$2" ]] && cmp -s "$1" "$2"; }
+
+set_conf() {
+  local tmp rtmp ttmp changed_r=0 changed_t=0
+  mkdir -p "${CONF%/*}" "$DIR"
+  tmp=$(mktemp "${CONF%/*}/.events.XXXXXX")
+  head -c 16384 > "$tmp"
+  parse "$tmp" || { rm -f "$tmp"; die "settings refused: a line is unknown or out of range"; }
+  if [[ $ENABLED == 1 ]]; then
+    command -v rsyslogd >/dev/null && command -v snmptrapd >/dev/null || { rm -f "$tmp"; die "rsyslog / snmptrapd are not installed on this gateway (installer 0.7.0 or later)"; }
+    rtmp=$(mktemp /etc/rsyslog.d/.easygate-events.XXXXXX); ttmp=$(mktemp "${CONF%/*}/.snmptrapd.XXXXXX")
+    write_rsyslog "$rtmp"; write_trapd "$ttmp"; chmod 644 "$rtmp"; chmod 600 "$ttmp"
+    # rsyslog's own check of the new file, before it is used
+    if ! rsyslogd -N1 -f "$rtmp" >/dev/null 2>&1; then rm -f "$tmp" "$rtmp" "$ttmp"; die "settings refused by rsyslog (rsyslogd -N1)"; fi
+    if same "$rtmp" "$RSYSLOG_CONF"; then rm -f "$rtmp"; else mv -f "$rtmp" "$RSYSLOG_CONF"; changed_r=1; fi
+    if same "$ttmp" "$TRAPD_CONF"; then rm -f "$ttmp"; else mv -f "$ttmp" "$TRAPD_CONF"; changed_t=1; fi
+    chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+    systemctl enable easygate-events easygate-snmptrapd >/dev/null 2>&1
+    systemctl restart easygate-events || die "easygate-events did not start"
+    if (( changed_r )) || ! systemctl is-active --quiet rsyslog; then systemctl restart rsyslog || die "rsyslog did not start"; fi
+    if (( changed_t )) || ! systemctl is-active --quiet easygate-snmptrapd; then
+      systemctl stop easygate-snmptrapd >/dev/null 2>&1
+      # users only from the settings: the daemon's saved copies of earlier users are dropped
+      rm -f "$TRAPD_DIR/snmptrapd.conf"
+      systemctl start easygate-snmptrapd || die "the trap daemon did not start (journalctl -u easygate-snmptrapd)"
+    fi
+  else
+    if [[ -f "$RSYSLOG_CONF" ]]; then rm -f "$RSYSLOG_CONF"; systemctl restart rsyslog >/dev/null 2>&1 || true; fi
+    systemctl disable --now easygate-snmptrapd easygate-events >/dev/null 2>&1 || true
+    rm -f "$TRAPD_CONF" "$TRAPD_DIR/snmptrapd.conf"
+    chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+  fi
+  firewall
+  status
+  sha256sum "$CONF" | cut -d' ' -f1
+}
+
+case "${1:-}" in
+  set) set_conf ;;
+  status) status ;;
+  firewall) firewall ;;
+  follow) follow ;;
+  trap) trap_in ;;
+  read) read_log "${2:-}" "${3:-}" ;;
+  *) echo "usage: easygate-events set|status|firewall|follow|trap|read <after> <max>" >&2; exit 2 ;;
+esac
+EOF
+
+put 644 /etc/systemd/system/easygate-events.service <<'EOF'
+[Unit]
+Description=EasyGate - keeps the syslog of the site's devices for the server
+After=nftables.service
+Before=rsyslog.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/easygate-events firewall
+ExecStart=/usr/local/sbin/easygate-events follow
+Restart=always
+RestartSec=5
+Nice=5
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+put 644 /etc/systemd/system/easygate-snmptrapd.service <<'EOF'
+[Unit]
+Description=EasyGate - receives the SNMPv3 informs of the site's devices (UDP 162)
+After=network-online.target nftables.service easygate-events.service
+
+[Service]
+Type=simple
+# its own saved state (engine boots, users) apart from the package's
+Environment=SNMP_PERSISTENT_DIR=/var/lib/easygate-gateway/snmptrapd
+ExecStartPre=/usr/bin/mkdir -p /var/lib/easygate-gateway/snmptrapd
+ExecStart=/usr/sbin/snmptrapd -f -C -c /etc/easygate-gateway/snmptrapd.conf -On -Lsd -p /run/easygate-snmptrapd.pid udp:162
+Restart=on-failure
+RestartSec=10
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+if install_events; then
+  EV_ON=0
+  [[ -f /etc/easygate-gateway/events.conf ]] && grep -qx 'ENABLED=1' /etc/easygate-gateway/events.conf && EV_ON=1
+  if (( EV_ON )); then
+    systemctl restart easygate-events || warn "syslog / traps: easygate-events did not start"
+    systemctl restart easygate-snmptrapd || warn "syslog / traps: the trap daemon did not start"
+    EVENTS_STATE="syslog (UDP 514) and SNMPv3 informs (UDP 162) received"
+  else
+    systemctl disable --now easygate-events easygate-snmptrapd >/dev/null 2>&1 || true
+  fi
+  /usr/local/sbin/easygate-events firewall || true
+else
+  warn "syslog / traps: rsyslog / snmptrapd could not be installed. Everything else works; run the installer again later."
+  EVENTS_STATE="not installed (run the installer again)"
 fi
 
 # ---- 9. Start tunnel --------------------------------------------------------
@@ -1622,6 +2119,7 @@ cat <<EOF
  SSH host key:         $HOST_FP
  Time sync:            $TIME_SYNC
  Zabbix:               $ZABBIX_STATE
+ Syslog / traps:       $EVENTS_STATE
  Tunnel watchdog:      $( (( RESTART_AFTER > 0 )) && echo "restart after ${RESTART_AFTER}s without reply" || echo "no restarts"), retries ${RETRY_EVERY}s/${RETRY_THEN}s (x${RETRY_COUNT} each) then ${RETRY_LAST}s, UDP check every ${UDP_CHECK}s
  TCP fallback:         $( (( TCP_PORT > 0 )) && echo "TLS to $SERVER:$TCP_PORT when UDP is blocked (if the server allows it)" || echo "off")
 

@@ -16,7 +16,7 @@
 #     --keep-packages  keep the wireguard-tools package installed
 # =============================================================================
 set -uo pipefail
-VERSION="0.6.1"
+VERSION="0.7.0"
 ADMIN_USER="easyadmin"
 ASSUME_YES=no; KEEP_USER=no; KEEP_PKGS=no
 
@@ -61,6 +61,8 @@ This removes the EasyGate configuration from $(hostname):
   - the tunnel watchdog (and its restart counter), the TCP 443 fallback client and the wg-quick boot settings
   - the local checks (easygate-localcheck, easygate-report.socket), their device list and the results kept on this gateway
   - the Zabbix proxy (v0.6.0): its settings, key, data and the zabbix-proxy-sqlite3 / zabbix-release packages (and fping, if the installer added it)
+  - the gateway's own health (v0.7.0): the easygate-health timer and Zabbix agent 2 (the package only if the installer added it)
+  - the syslog / trap collector (v0.7.0): easygate-events, its trap daemon, settings and the messages kept here; rsyslog back to its own settings (rsyslog / snmptrapd removed only if the installer added them)
   - the EasyGate firewall and NAT rules (the previous firewall is restored)
   - IP forwarding and the EasyGate SSH rules
   - the file services (TFTP, HTTP, SFTP / SCP), the 'files' account and the files in /srv/easygate-files
@@ -82,6 +84,31 @@ step() {  # step <description> <command...>: run, report, keep going on failure
   if "$@"; then log "$desc"; else warn "$desc - FAILED (continuing)"; FAILED=1; fi
 }
 
+# ---- 0a. Syslog and traps (installer v0.7.0): the collector and the trap daemon stopped, their settings and buffer
+# removed, rsyslog back to its own settings; rsyslog / snmptrapd purged only when the installer added them. First, while
+# /etc/easygate-gateway still says what was added. ----
+remove_events() {
+  systemctl disable --now easygate-snmptrapd.service easygate-events.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/easygate-snmptrapd.service /etc/systemd/system/easygate-events.service /usr/local/sbin/easygate-events
+  if [[ -f /etc/rsyslog.d/30-easygate-events.conf ]]; then
+    rm -f /etc/rsyslog.d/30-easygate-events.conf
+    systemctl restart rsyslog >/dev/null 2>&1 || true
+  fi
+  rm -rf /var/log/easygate
+  rm -f /etc/easygate-gateway/events.conf /etc/easygate-gateway/snmptrapd.conf
+  systemctl unmask snmptrapd.service snmptrapd.socket >/dev/null 2>&1 || true
+  systemctl daemon-reload
+  export DEBIAN_FRONTEND=noninteractive
+  local pkgs=() p
+  for p in snmptrapd rsyslog; do
+    [[ -e /etc/easygate-gateway/.added-$p ]] && dpkg -s "$p" >/dev/null 2>&1 && [[ "${KEEP_PKGS:-}" != yes ]] && pkgs+=("$p")
+  done
+  [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
+  rm -f /etc/easygate-gateway/.added-snmptrapd /etc/easygate-gateway/.added-rsyslog
+  return 0
+}
+[[ -e /usr/local/sbin/easygate-events || -e /etc/systemd/system/easygate-snmptrapd.service ]] && step "Removed the syslog / trap collector, its settings and buffer" remove_events
+
 # ---- 0. Local checks (installer v0.4.9): the loop and its device list, stopped first (its results are in
 # /var/lib/easygate-gateway, removed with the watchdog below) ----
 remove_localcheck() {
@@ -97,6 +124,10 @@ remove_localcheck() {
 # ---- 0b. Zabbix proxy (installer v0.6.0): stopped, its settings, PSK key and data removed, then its packages ----
 remove_zabbix() {
   systemctl disable --now zabbix-proxy >/dev/null 2>&1 || true
+  # v0.7.0: the gateway's own health (agent 2 and its values timer)
+  systemctl disable --now easygate-health.timer zabbix-agent2 >/dev/null 2>&1 || true
+  rm -f /usr/local/sbin/easygate-health /etc/systemd/system/easygate-health.service /etc/systemd/system/easygate-health.timer \
+    /etc/zabbix/zabbix_agent2.d/easygate-health.conf /run/easygate/health
   rm -f /usr/local/sbin/easygate-zabbix /etc/zabbix/easygate-proxy.psk /etc/easygate-gateway/zabbix.conf
   rm -rf /etc/systemd/system/zabbix-proxy.service.d
   systemctl daemon-reload
@@ -105,8 +136,10 @@ remove_zabbix() {
   for p in zabbix-proxy-sqlite3 zabbix-release; do dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p"); done
   # v0.6.1: fping only when the installer added it (it was not there before)
   [[ -e /etc/zabbix/.easygate-fping ]] && dpkg -s fping >/dev/null 2>&1 && [[ "${KEEP_PKGS:-}" != yes ]] && pkgs+=(fping)
+  # v0.7.0: agent 2 only when the installer added it
+  [[ -e /etc/zabbix/.easygate-agent2 ]] && dpkg -s zabbix-agent2 >/dev/null 2>&1 && pkgs+=(zabbix-agent2)
   [[ ${#pkgs[@]} -gt 0 ]] && apt-get purge -y -q "${pkgs[@]}" >/dev/null
-  rm -f /var/lib/zabbix/zabbix_proxy.db /etc/zabbix/.easygate-fping
+  rm -f /var/lib/zabbix/zabbix_proxy.db /etc/zabbix/.easygate-fping /etc/zabbix/.easygate-agent2
   return 0
 }
 [[ -e /usr/local/sbin/easygate-zabbix ]] || dpkg -s zabbix-proxy-sqlite3 >/dev/null 2>&1 && step "Removed the Zabbix proxy, its settings and key" remove_zabbix

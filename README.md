@@ -10,7 +10,7 @@ Always download a **tagged version** and check its SHA-256 against the value you
 from EasyTech before running it.
 
 ```bash
-VER=v0.6.1
+VER=v0.7.0
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-setup.sh"
 sha256sum easygate-gateway-setup.sh        # must match the published hash for ${VER}
 sudo bash easygate-gateway-setup.sh \
@@ -88,6 +88,19 @@ site's approved subnets and only while Zabbix is on. On the gateway: `sudo easyg
 `journalctl -u zabbix-proxy`. From v0.6.1 the installer also adds `fping` (the templates' ping items need it) and
 rewrites the proxy's settings file from the saved settings when it upgrades a gateway whose proxy is on.
 
+**Syslog and SNMP traps (from v0.7.0).** The installer adds `rsyslog` and `snmptrapd` if they are missing (their own
+services stay masked) and a small collector, **switched off**. When Syslog and traps are turned on in the EasyGate server
+(Settings → Monitoring → Syslog and traps), the gateway's LAN address receives syslog on UDP 514 (notice level and worse,
+editable) and SNMPv3 informs on UDP 162, only from the site's approved subnets, with the users of the customer's SNMPv3
+profiles. It keeps them on disk (72 h / 20 MB by default) until the server reads them through the tunnel, so nothing is
+lost while the line is down. On the gateway: `sudo easygate-events status`, `journalctl -u easygate-events`.
+
+**Gateway health (from v0.7.0).** The installer also adds Zabbix **agent 2**, which runs only while the Zabbix proxy runs:
+it reports the gateway's own disk, memory, CPU, services, tunnel and collector to the gateway's own proxy (127.0.0.1;
+nothing is opened on the LAN or the tunnel). A one-minute timer writes the gateway's own health values for it
+(`/run/easygate/health`). The EasyGate server can also update the gateway's Zabbix packages within their series, when a
+person presses Update in the portal: `sudo easygate-zabbix versions` shows what it would install.
+
 At the end the script prints an **enrollment code** (`EG1.…`). Paste it into the EasyGate
 portal: it carries the gateway public key, the site public IP, the LAN and the gateway's SSH
 host key (which the portal pins, so it only ever talks to this gateway). The code contains no
@@ -125,7 +138,7 @@ Run it on the gateway console or over SSH from the LAN (not over the tunnel), lo
 with the site's own admin account:
 
 ```bash
-VER=v0.6.1
+VER=v0.7.0
 curl -fsSLO "https://raw.githubusercontent.com/dinos1979/easygate-installer/${VER}/easygate-gateway-remove.sh"
 sha256sum easygate-gateway-remove.sh       # must match the published hash for ${VER}
 sudo bash easygate-gateway-remove.sh       # asks you to type REMOVE
@@ -144,6 +157,7 @@ whose installer differs from the server.
 
 | Version | SHA-256 |
 |---|---|
+| v0.7.0 | `easygate-gateway-setup.sh` `b7e8f45d58d3c9dc621e5a77722e7d1dba66002f6bf65e9355749c67a1fccbc5` — syslog (UDP 514) and SNMPv3 informs (UDP 162) from the site's devices, received on the LAN from the approved subnets only and buffered for the server (`easygate-events`, `easygate-snmptrapd`); adds `rsyslog` / `snmptrapd` if missing. Off until the server turns it on. Zabbix agent 2 next to the proxy (gateway health, to the local proxy only) and `easygate-zabbix versions` / `upgrade` for updates started from the portal. Needs EasyGate server v0.7.0<br>`easygate-gateway-remove.sh` `bd8a0731b264894704bfb035c24a5df7816a81c1a47dc3cf9c8344b315a80eef` — also removes the collector, the health timer and agent 2, and `rsyslog` / `snmptrapd` / `zabbix-agent2` when the installer added them |
 | v0.6.1 | `easygate-gateway-setup.sh` `2c19719e9fb6edf438574c872e78ef30a969dd27311209685f2b33ab2f7b54bb` — adds `fping` for the Zabbix ping items (given the raw-socket capability when the zabbix user cannot ping otherwise) and `FpingLocation` in the proxy settings; an upgrade rewrites the proxy settings from the saved ones (`easygate-zabbix rewrite`). Needs EasyGate server v0.6.1<br>`easygate-gateway-remove.sh` `20ca07cd8f3eee152d824f3ea127fe271fa3196f0e760c64ac54904aef845f6d` — also removes `fping` when the installer added it |
 | v0.6.0 | `easygate-gateway-setup.sh` `87b69067b8866c6282ce19bd93ea0a17edbb1c66f3cade6c25eb294870f75561` — Zabbix proxy 8.0 LTS (`zabbix-proxy-sqlite3`, official repository, release package pinned by SHA-256), off until the EasyGate server turns Zabbix on and sends its settings (`easygate-zabbix`); active proxy to the server's tunnel address TCP 10051, TLS-PSK; agents on the LAN TCP 10051 from the approved subnets only. Needs EasyGate server v0.6.0<br>`easygate-gateway-remove.sh` `587adb700468f53796a05d83d83451e63183a1b708b007141367ee9f2afbe1dd` — also removes the Zabbix proxy, its repository, settings and data |
 | v0.5.0 | `easygate-gateway-setup.sh` `d011e52754925545a24ea8081e579cc4b65927b5e6194e4440468ac34e8b3d29` — the gateway checks its devices all the time and the EasyGate server reads the results through the tunnel (TCP 9180 on the tunnel address, `easygate-report.socket`, allowed only from the server's tunnel address); needs EasyGate server v0.5.0. The server's setting decides (Settings → Monitoring → Gateway checks)<br>`easygate-gateway-remove.sh` `002882c6a83e6e8a6aed377a1db667a09d081506fc57ba896a8546250bc1b29b` — also removes the result reader
